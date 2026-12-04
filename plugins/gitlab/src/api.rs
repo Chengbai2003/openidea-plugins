@@ -4,13 +4,23 @@
 
 use openidea_plugin::host::storage;
 use openidea_plugin::{Error, HttpRequest, LogLevel, host};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::safe;
+
+/// Tolerates `null` JSON fields on older GitLab versions (e.g. CE 13.8.8) by falling back to `Default`.
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
 
 const DEFAULT_SERVER: &str = "https://gitlab.com";
 
@@ -61,9 +71,12 @@ pub struct Pipeline {
 pub struct Job {
     pub id: u64,
     pub name: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub stage: String,
     pub status: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub web_url: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub allow_failure: bool,
 }
 
@@ -88,8 +101,11 @@ struct Label {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct DiffRefs {
+    #[serde(deserialize_with = "null_as_default")]
     pub base_sha: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub head_sha: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub start_sha: String,
 }
 
@@ -103,21 +119,46 @@ pub struct MergeRequest {
     pub title: String,
     pub description: Option<String>,
     pub state: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub draft: bool,
+    #[serde(deserialize_with = "null_as_default")]
+    pub work_in_progress: bool,
     pub source_branch: String,
     pub target_branch: String,
     pub author: User,
+    #[serde(deserialize_with = "null_as_default")]
     pub reviewers: Vec<User>,
+    #[serde(deserialize_with = "null_as_default")]
     pub assignees: Vec<User>,
+    #[serde(deserialize_with = "null_as_default")]
     pub labels: Vec<String>,
     pub milestone: Option<Milestone>,
     pub web_url: String,
     pub sha: Option<String>,
     pub detailed_merge_status: Option<String>,
+    pub merge_status: Option<String>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub has_conflicts: bool,
     pub head_pipeline: Option<Pipeline>,
     pub force_remove_source_branch: Option<bool>,
+    #[serde(deserialize_with = "null_as_default")]
     pub squash: bool,
     pub user: Option<Permissions>,
+}
+
+impl MergeRequest {
+    /// GitLab 13.12+ returns `draft`; GitLab 13.8 returns `work_in_progress`.
+    pub fn is_draft(&self) -> bool {
+        self.draft || self.work_in_progress
+    }
+
+    /// GitLab 15.6+ returns `detailed_merge_status`; older servers return `merge_status` and `has_conflicts`.
+    pub fn is_mergeable(&self) -> bool {
+        match self.detailed_merge_status.as_deref() {
+            Some(status) => status == "mergeable",
+            None => self.merge_status.as_deref() == Some("can_be_merged") && !self.is_draft() && !self.has_conflicts,
+        }
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -136,9 +177,13 @@ pub struct Approver {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct Approvals {
+    #[serde(deserialize_with = "null_as_default")]
     pub approved_by: Vec<Approver>,
+    #[serde(deserialize_with = "null_as_default")]
     pub approvals_left: u32,
+    #[serde(deserialize_with = "null_as_default")]
     pub user_has_approved: bool,
+    #[serde(deserialize_with = "null_as_default")]
     pub user_can_approve: bool,
 }
 
@@ -155,11 +200,16 @@ pub struct NotePosition {
 #[serde(default)]
 pub struct Note {
     pub id: u64,
+    #[serde(deserialize_with = "null_as_default")]
     pub body: String,
     pub author: User,
+    #[serde(deserialize_with = "null_as_default")]
     pub created_at: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub system: bool,
+    #[serde(deserialize_with = "null_as_default")]
     pub resolvable: bool,
+    #[serde(deserialize_with = "null_as_default")]
     pub resolved: bool,
     pub position: Option<NotePosition>,
 }
@@ -232,11 +282,17 @@ pub struct DraftNote {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct FileDiff {
+    #[serde(deserialize_with = "null_as_default")]
     pub old_path: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub new_path: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub diff: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub new_file: bool,
+    #[serde(deserialize_with = "null_as_default")]
     pub deleted_file: bool,
+    #[serde(deserialize_with = "null_as_default")]
     pub renamed_file: bool,
 }
 
@@ -247,6 +303,7 @@ pub struct Commit {
     pub short_id: String,
     pub title: String,
     pub author_name: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub parent_ids: Vec<String>,
 }
 
@@ -444,7 +501,7 @@ impl Drop for Interactive {
     }
 }
 
-fn send(method: &str, url: String, body: Option<Value>) -> Result<Value, Error> {
+fn send_with_status(method: &str, url: String, body: Option<Value>) -> Result<(u16, String), Error> {
     if CALLBACK_DEADLINE.get().is_some() && method!="GET" {return Err("Snapshot callbacks permit GET reads only.".into());}
     let mut request = HttpRequest {
         method: method.into(),
@@ -461,22 +518,42 @@ fn send(method: &str, url: String, body: Option<Value>) -> Result<Value, Error> 
 
     let response = host::fetch(&request)?;
     require_callback_read_budget()?;
-    let text = response.text();
+    Ok((response.status, response.text()))
+}
 
-    match response.status {
+fn interpret_response(status: u16, text: &str) -> Result<Value, Error> {
+    match status {
         200..=299 if text.trim().is_empty() => Ok(Value::Null),
-        200..=299 => serde_json::from_str(&text).map_err(|e| Error::Failed(format!("Unexpected GitLab response: {e}"))),
+        200..=299 => serde_json::from_str(text).map_err(|e| Error::Failed(format!("Unexpected GitLab response: {e}"))),
         401 => Err("GitLab rejected the access token. Check it in Settings › Plugins › GitLab.".into()),
-        status => Err(Error::Failed(format!("GitLab returned {status}: {}", error_message(&text)).chars().take(200).collect())),
+        status => Err(Error::Failed(format!("GitLab returned {status}: {}", error_message(text)).chars().take(200).collect())),
     }
+}
+
+fn send(method: &str, url: String, body: Option<Value>) -> Result<Value, Error> {
+    let (status, text) = send_with_status(method, url, body)?;
+    interpret_response(status, &text)
 }
 
 fn parse<T: DeserializeOwned>(value: Value) -> Result<T, Error> {
     serde_json::from_value(value).map_err(|e| Error::Failed(format!("Unexpected GitLab response: {e}")))
 }
 
+fn rest_with_status(method: &str, path: &str, body: Option<Value>) -> Result<(u16, String), Error> {
+    send_with_status(method, format!("{server}/api/v4{path}", server = server()), body)
+}
+
 fn rest(method: &str, path: &str, body: Option<Value>) -> Result<Value, Error> {
     send(method, format!("{server}/api/v4{path}", server = server()), body)
+}
+
+/// Per-server capability flags discovered lazily when talking to older GitLab instances (e.g. CE 13.8.8).
+#[derive(Clone, Copy, Debug, Default)]
+struct ServerCompat {
+    legacy_diffs: bool,
+    draft_notes_unsupported: bool,
+    approvals_unsupported: bool,
+    set_draft_rest_fallback: bool,
 }
 
 const MAX_PAGES: usize = 10;
@@ -487,6 +564,30 @@ thread_local! {
     static DEADLINE: Cell<Option<u64>> = const { Cell::new(None) };
     static CALLBACK_DEADLINE: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
     static INTERACTIVE: Cell<bool> = const { Cell::new(false) };
+    static COMPAT: RefCell<BTreeMap<String, ServerCompat>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+fn compat() -> ServerCompat {
+    let origin = server();
+    COMPAT.with(|map| map.borrow().get(&origin).copied().unwrap_or_default())
+}
+
+fn mark_compat(update: impl FnOnce(&mut ServerCompat)) {
+    let origin = server();
+    COMPAT.with(|map| update(map.borrow_mut().entry(origin).or_default()));
+}
+
+pub fn supports_draft_notes() -> bool {
+    !compat().draft_notes_unsupported
+}
+
+pub fn supports_approvals() -> bool {
+    !compat().approvals_unsupported
+}
+
+#[cfg(test)]
+pub(crate) fn reset_compat() {
+    COMPAT.with(|map| map.borrow_mut().clear());
 }
 
 /// Content-tab actions expire after15s in the pinned host. Limit their remote
@@ -653,7 +754,15 @@ impl Project<'_> {
     }
 
     pub fn approvals(&self, iid: u64) -> Result<Approvals, Error> {
-        parse(rest("GET", &self.mr(iid, "/approvals"), None)?)
+        if compat().approvals_unsupported {
+            return Ok(Approvals::default());
+        }
+        let (status, text) = rest_with_status("GET", &self.mr(iid, "/approvals"), None)?;
+        if matches!(status, 403 | 404 | 405) {
+            mark_compat(|c| c.approvals_unsupported = true);
+            return Ok(Approvals::default());
+        }
+        parse(interpret_response(status, &text)?)
     }
 
     pub fn info(&self) -> Result<ProjectInfo, Error> {
@@ -692,8 +801,45 @@ impl Project<'_> {
         }
     }
 
+    fn legacy_changes(&self, iid: u64) -> Result<Vec<FileDiff>, Error> {
+        #[derive(Deserialize)]
+        struct MergeRequestChanges {
+            #[serde(default, deserialize_with = "null_as_default")]
+            changes: Vec<FileDiff>,
+        }
+        let response: MergeRequestChanges = parse(rest("GET", &self.mr(iid, "/changes"), None)?)?;
+        Ok(response.changes)
+    }
+
     pub fn diffs(&self, iid: u64) -> Result<Vec<FileDiff>, Error> {
-        paged(&self.mr(iid, "/diffs"), 100)
+        if compat().legacy_diffs {
+            return self.legacy_changes(iid);
+        }
+        let path = self.mr(iid, "/diffs");
+        let (status, text) = rest_with_status("GET", &format!("{path}?per_page=100&page=1"), None)?;
+        if status == 404 {
+            let changes = self.legacy_changes(iid)?;
+            mark_compat(|c| c.legacy_diffs = true);
+            return Ok(changes);
+        }
+        let mut all: Vec<FileDiff> = parse(interpret_response(status, &text)?)?;
+        if all.len() < 100 {
+            return Ok(all);
+        }
+        let deadline = DEADLINE.get().unwrap_or_else(|| now_secs() + PAGING_BUDGET_SECS);
+        for page in 2..=MAX_PAGES {
+            if now_secs() >= deadline {
+                host::log(LogLevel::Warn, &format!("{path}: out of time after {} pages; showing the first {} results.", page - 1, all.len()));
+                break;
+            }
+            let items: Vec<FileDiff> = parse(rest("GET", &format!("{path}?per_page=100&page={page}"), None)?)?;
+            let last = items.len() < 100;
+            all.extend(items);
+            if last {
+                break;
+            }
+        }
+        Ok(all)
     }
 
     /// Newest first, as GitLab lists them.
@@ -740,7 +886,15 @@ impl Project<'_> {
     }
 
     pub fn draft_notes(&self, iid: u64) -> Result<Vec<DraftNote>, Error> {
-        parse(rest("GET", &self.mr(iid, "/draft_notes"), None)?)
+        if compat().draft_notes_unsupported {
+            return Ok(Vec::new());
+        }
+        let (status, text) = rest_with_status("GET", &self.mr(iid, "/draft_notes"), None)?;
+        if matches!(status, 403 | 404 | 405) {
+            mark_compat(|c| c.draft_notes_unsupported = true);
+            return Ok(Vec::new());
+        }
+        parse(interpret_response(status, &text)?)
     }
 
     /// A pending review comment: on a diff line, as a reply, or on the merge request.
@@ -754,11 +908,21 @@ impl Project<'_> {
             body["in_reply_to_discussion_id"] = json!(safe::discussion_id(discussion)?);
         }
 
-        rest("POST", &self.mr(iid, "/draft_notes"), Some(body)).map(drop)
+        let (status, text) = rest_with_status("POST", &self.mr(iid, "/draft_notes"), Some(body))?;
+        if matches!(status, 403 | 404 | 405) {
+            mark_compat(|c| c.draft_notes_unsupported = true);
+            return Err("Pending review comments are not supported by this GitLab server. Post the comment directly instead.".into());
+        }
+        interpret_response(status, &text).map(drop)
     }
 
     pub fn publish_drafts(&self, iid: u64) -> Result<(), Error> {
-        rest("POST", &self.mr(iid, "/draft_notes/bulk_publish"), None).map(drop)
+        let (status, text) = rest_with_status("POST", &self.mr(iid, "/draft_notes/bulk_publish"), None)?;
+        if matches!(status, 403 | 404 | 405) {
+            mark_compat(|c| c.draft_notes_unsupported = true);
+            return Err("Pending review comments are not supported by this GitLab server.".into());
+        }
+        interpret_response(status, &text).map(drop)
     }
 
     /// State, label and milestone changes, oldest first.
@@ -766,7 +930,11 @@ impl Project<'_> {
         let mut events = Vec::new();
 
         for kind in ["state", "label", "milestone"] {
-            let list: Vec<Value> = parse(rest("GET", &self.mr(iid, &format!("/resource_{kind}_events?per_page=100")), None)?)?;
+            let (status, text) = rest_with_status("GET", &self.mr(iid, &format!("/resource_{kind}_events?per_page=100")), None)?;
+            if matches!(status, 403 | 404 | 405) {
+                continue;
+            }
+            let list: Vec<Value> = parse(interpret_response(status, &text)?)?;
             events.extend(list.iter().map(|e| timeline_event(kind, e)));
         }
 
@@ -776,11 +944,21 @@ impl Project<'_> {
     }
 
     pub fn approve(&self, iid: u64) -> Result<(), Error> {
-        rest("POST", &self.mr(iid, "/approve"), None).map(drop)
+        let (status, text) = rest_with_status("POST", &self.mr(iid, "/approve"), None)?;
+        if matches!(status, 403 | 404 | 405) {
+            mark_compat(|c| c.approvals_unsupported = true);
+            return Err("Merge request approvals are not supported by this GitLab server.".into());
+        }
+        interpret_response(status, &text).map(drop)
     }
 
     pub fn unapprove(&self, iid: u64) -> Result<(), Error> {
-        rest("POST", &self.mr(iid, "/unapprove"), None).map(drop)
+        let (status, text) = rest_with_status("POST", &self.mr(iid, "/unapprove"), None)?;
+        if matches!(status, 403 | 404 | 405) {
+            mark_compat(|c| c.approvals_unsupported = true);
+            return Err("Merge request approvals are not supported by this GitLab server.".into());
+        }
+        interpret_response(status, &text).map(drop)
     }
 
     pub fn merge(&self, mr: &MergeRequest, remove_source_branch: bool, squash: bool) -> Result<(), Error> {
@@ -887,33 +1065,74 @@ impl Project<'_> {
         let body = json!({"query":"mutation($projectPath: ID!, $iid: String!, $userId: UserID!) { mergeRequestReviewerRereview(input: {projectPath: $projectPath, iid: $iid, userId: $userId}) { errors } }",
             "variables":{"projectPath":self.0,"iid":iid.to_string(),"userId":format!("gid://gitlab/User/{reviewer}")}});
         let response=send("POST",format!("{}/api/graphql",server()),Some(body))?;
-        if response["errors"].as_array().is_some_and(|errors|!errors.is_empty()) {return Err("GitLab rejected the re-review request.".into());}
+        if let Some(errors) = response["errors"].as_array().filter(|errors| !errors.is_empty()) {
+            let unsupported = errors.iter().filter_map(|e| e["message"].as_str()).any(|m| m.contains("mergeRequestReviewerRereview") || m.contains("doesn't exist"));
+            if unsupported {
+                return Err("Re-requesting review requires GitLab 15.1 or newer. Mention the reviewer in a comment instead.".into());
+            }
+            return Err("GitLab rejected the re-review request.".into());
+        }
         let errors=response["data"]["mergeRequestReviewerRereview"]["errors"].as_array().ok_or("GitLab did not acknowledge the re-review request.")?;
         if !errors.is_empty() {return Err("GitLab could not re-request review. Refresh reviewers or open the merge request on GitLab.".into());}
         Ok(())
     }
 
-    /// REST has no draft flag; the original uses this same mutation.
+    /// Toggles draft status: uses GraphQL `mergeRequestSetDraft` (GitLab 13.12+) and falls back
+    /// to updating the title prefix (`Draft:` / `WIP:`) via REST for older servers (e.g. CE 13.8.8).
     pub fn set_draft(&self, iid: u64, draft: bool) -> Result<(), Error> {
-        let body = json!({
-            "query": "mutation($projectPath: ID!, $iid: String!, $draft: Boolean!) { \
-                mergeRequestSetDraft(input: {projectPath: $projectPath, iid: $iid, draft: $draft}) { errors } }",
-            "variables": { "projectPath": self.0, "iid": iid.to_string(), "draft": draft },
-        });
-        let response = send("POST", format!("{}/api/graphql", server()), Some(body))?;
-
-        let errors = response["errors"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|e| e["message"].as_str())
-            .chain(response["data"]["mergeRequestSetDraft"]["errors"].as_array().into_iter().flatten().filter_map(Value::as_str))
-            .collect::<Vec<_>>();
-        if !errors.is_empty() {
-            return Err(Error::Failed(errors.join("; ")));
+        if !compat().set_draft_rest_fallback {
+            let body = json!({
+                "query": "mutation($projectPath: ID!, $iid: String!, $draft: Boolean!) { \
+                    mergeRequestSetDraft(input: {projectPath: $projectPath, iid: $iid, draft: $draft}) { errors } }",
+                "variables": { "projectPath": self.0, "iid": iid.to_string(), "draft": draft },
+            });
+            let (status, text) = send_with_status("POST", format!("{}/api/graphql", server()), Some(body))?;
+            if !matches!(status, 404 | 405) {
+                let response = interpret_response(status, &text)?;
+                let graphql_errors: Vec<&str> = response["errors"].as_array().into_iter().flatten().filter_map(|e| e["message"].as_str()).collect();
+                let unsupported = graphql_errors.iter().any(|m| m.contains("mergeRequestSetDraft") || m.contains("doesn't exist"));
+                if !unsupported {
+                    let errors = graphql_errors
+                        .into_iter()
+                        .chain(response["data"]["mergeRequestSetDraft"]["errors"].as_array().into_iter().flatten().filter_map(Value::as_str))
+                        .collect::<Vec<_>>();
+                    if !errors.is_empty() {
+                        return Err(Error::Failed(errors.join("; ")));
+                    }
+                    return Ok(());
+                }
+            }
         }
 
+        let mr = self.merge_request(iid)?;
+        let title = title_with_draft(&mr.title, draft);
+        self.update_merge_request(iid, json!({ "title": title }))?;
+        mark_compat(|c| c.set_draft_rest_fallback = true);
         Ok(())
+    }
+}
+
+/// Adds or strips GitLab's `Draft:` / `WIP:` title prefix (used by GitLab < 13.12).
+pub(crate) fn title_with_draft(title: &str, draft: bool) -> String {
+    let mut rest = title.trim_start();
+    let mut had_prefix = false;
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let stripped = ["draft:", "draft -", "[draft]", "(draft)", "wip:", "[wip]", "(wip)"]
+            .into_iter()
+            .find_map(|prefix| lower.starts_with(prefix).then(|| rest[prefix.len()..].trim_start()));
+        match stripped {
+            Some(next) if !next.is_empty() => {
+                had_prefix = true;
+                rest = next;
+            }
+            _ => break,
+        }
+    }
+    match draft {
+        true if had_prefix => title.to_owned(),
+        true => format!("Draft: {rest}"),
+        false => rest.to_owned(),
     }
 }
 
@@ -1135,5 +1354,172 @@ mod tests {
         assert_eq!(error_message(r#"{"message":"405 Method Not Allowed"}"#), "405 Method Not Allowed");
         assert_eq!(error_message(r#"{"message":{"base":["nope"]}}"#), r#"{"base":["nope"]}"#);
         assert_eq!(error_message("plain"), "plain");
+    }
+
+    fn ce13_host() -> openidea_plugin::mock::MockHost {
+        reset_compat();
+        let host = openidea_plugin::mock::MockHost::install().with_capabilities(&["net:git13.corp.test", "secrets", "storage"]);
+        host.set_secret(TOKEN, "glpat-ce13");
+        host.set_setting("server", "\"https://git13.corp.test\"");
+        storage::set(TOKEN_ORIGIN_KEY, "https://git13.corp.test").unwrap();
+        host
+    }
+
+    #[test]
+    fn diffs_falls_back_to_changes_on_404_and_caches_per_server() {
+        let host = ce13_host();
+        host.on_fetch(|r| {
+            if r.url.contains("/merge_requests/7/diffs") {
+                Ok(openidea_plugin::HttpResponse { status: 404, headers: vec![], body: br#"{"error":"404 Not Found"}"#.to_vec() })
+            } else if r.url.ends_with("/merge_requests/7/changes") {
+                Ok(openidea_plugin::HttpResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: br#"{"iid":7,"changes":[{"old_path":"src/a.rs","new_path":"src/a.rs","diff":"@@ -1 +1 @@\n-old\n+new\n","new_file":false,"renamed_file":false,"deleted_file":false}]}"#.to_vec(),
+                })
+            } else {
+                Ok(openidea_plugin::HttpResponse { status: 404, headers: vec![], body: b"{}".to_vec() })
+            }
+        });
+
+        let first = Project("g/p").diffs(7).unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].new_path, "src/a.rs");
+        assert!(first[0].diff.contains("+new"));
+        assert_eq!(host.requests().len(), 2);
+
+        // Second call goes directly to /changes without probing /diffs again.
+        let second = Project("g/p").diffs(7).unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(host.requests().len(), 3);
+        assert!(host.requests()[2].url.ends_with("/merge_requests/7/changes"));
+        reset_compat();
+    }
+
+    #[test]
+    fn draft_notes_degrades_to_empty_on_404_and_caches() {
+        let host = ce13_host();
+        host.on_fetch(|_| Ok(openidea_plugin::HttpResponse { status: 404, headers: vec![], body: br#"{"error":"404 Not Found"}"#.to_vec() }));
+
+        assert!(supports_draft_notes());
+        assert!(Project("g/p").draft_notes(7).unwrap().is_empty());
+        assert!(!supports_draft_notes());
+        assert_eq!(host.requests().len(), 1);
+
+        // Subsequent calls do not hit the server again.
+        assert!(Project("g/p").draft_notes(7).unwrap().is_empty());
+        assert_eq!(host.requests().len(), 1);
+        reset_compat();
+    }
+
+    #[test]
+    fn approvals_degrades_to_default_on_404_and_403_and_caches() {
+        for status in [404, 403] {
+            let host = ce13_host();
+            host.on_fetch(move |_| Ok(openidea_plugin::HttpResponse { status, headers: vec![], body: br#"{"message":"Forbidden or Not Found"}"#.to_vec() }));
+
+            assert!(supports_approvals());
+            let approvals = Project("g/p").approvals(7).unwrap();
+            assert!(approvals.approved_by.is_empty());
+            assert!(!approvals.user_can_approve);
+            assert!(!approvals.user_has_approved);
+            assert!(!supports_approvals());
+            assert_eq!(host.requests().len(), 1);
+
+            // Cached: no second HTTP request.
+            let _ = Project("g/p").approvals(7).unwrap();
+            assert_eq!(host.requests().len(), 1);
+        }
+        reset_compat();
+    }
+
+    #[test]
+    fn merge_request_deserializes_ce13_fields_and_nulls() {
+        let raw = json!({
+            "iid": 12,
+            "title": "WIP: Legacy CE 13.8 MR",
+            "state": "opened",
+            "work_in_progress": true,
+            "merge_status": "can_be_merged",
+            "has_conflicts": false,
+            "reviewers": null,
+            "assignees": null,
+            "labels": null,
+            "squash": null,
+            "diff_refs": { "base_sha": null, "head_sha": "abc123", "start_sha": null },
+            "user": { "can_merge": true }
+        });
+        let mr: MergeRequest = parse(raw).unwrap();
+        assert!(mr.is_draft());
+        assert!(!mr.is_mergeable());
+        assert!(mr.reviewers.is_empty());
+        assert_eq!(mr.diff_refs.as_ref().unwrap().head_sha, "abc123");
+
+        let ready_raw = json!({
+            "iid": 13,
+            "title": "Ready CE 13.8 MR",
+            "state": "opened",
+            "work_in_progress": false,
+            "merge_status": "can_be_merged",
+            "has_conflicts": false,
+            "user": { "can_merge": true }
+        });
+        let ready: MergeRequest = parse(ready_raw).unwrap();
+        assert!(!ready.is_draft());
+        assert!(ready.is_mergeable());
+
+        let note: Note = parse(json!({ "id": 1, "body": "hi", "resolvable": false, "resolved": null })).unwrap();
+        assert!(!note.resolved);
+    }
+
+    #[test]
+    fn set_draft_falls_back_to_rest_title_prefix_when_graphql_mutation_missing() {
+        let host = ce13_host();
+        host.on_fetch(|r| {
+            if r.url.ends_with("/api/graphql") {
+                Ok(openidea_plugin::HttpResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: br#"{"errors":[{"message":"Field 'mergeRequestSetDraft' doesn't exist on type 'Mutation'"}]}"#.to_vec(),
+                })
+            } else if r.method == "GET" && r.url.ends_with("/merge_requests/7") {
+                Ok(openidea_plugin::HttpResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: br#"{"iid":7,"title":"Fix login"}"#.to_vec(),
+                })
+            } else if r.method == "PUT" && r.url.ends_with("/merge_requests/7") {
+                Ok(openidea_plugin::HttpResponse { status: 200, headers: vec![], body: br#"{"iid":7,"title":"Draft: Fix login"}"#.to_vec() })
+            } else {
+                Ok(openidea_plugin::HttpResponse { status: 404, headers: vec![], body: b"{}".to_vec() })
+            }
+        });
+
+        Project("g/p").set_draft(7, true).unwrap();
+        let reqs = host.requests();
+        assert_eq!(reqs.len(), 3);
+        assert!(reqs[0].url.ends_with("/api/graphql"));
+        assert_eq!(reqs[2].method, "PUT");
+        let put_body: Value = serde_json::from_slice(reqs[2].body.as_deref().unwrap()).unwrap();
+        assert_eq!(put_body["title"], "Draft: Fix login");
+
+        assert_eq!(title_with_draft("WIP: Fix login", false), "Fix login");
+        assert_eq!(title_with_draft("Draft: Fix login", false), "Fix login");
+        assert_eq!(title_with_draft("Draft: Fix login", true), "Draft: Fix login");
+        reset_compat();
+    }
+
+    #[test]
+    fn rerequest_review_reports_clear_error_when_mutation_missing() {
+        let host = ce13_host();
+        host.on_fetch(|_| Ok(openidea_plugin::HttpResponse {
+            status: 200,
+            headers: vec![],
+            body: br#"{"errors":[{"message":"Field 'mergeRequestReviewerRereview' doesn't exist on type 'Mutation'"}]}"#.to_vec(),
+        }));
+
+        let err = Project("g/p").rerequest_review(7, 42).unwrap_err();
+        assert!(err.to_string().contains("15.1"), "{err}");
+        reset_compat();
     }
 }

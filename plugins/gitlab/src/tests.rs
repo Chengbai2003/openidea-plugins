@@ -4984,4 +4984,95 @@ mod workspace_selector {
 
         assert_eq!(workspace::repositories(&project, "/project").len(), 1, "the window's repository left GitLab");
     }
+
+    #[test]
+    fn gitlab_ce_13_8_overview_changes_and_direct_comments_work_without_modern_endpoints() {
+        api::reset_compat();
+        let host = MockHost::install().with_capabilities(&[
+            "vcs.read", "editor.read", "net:git13.corp.test", "secrets", "storage", "clipboard", "project.read", "events", "process:git",
+        ]);
+        host.set_secret(api::TOKEN, "glpat-ce13");
+        host.set_setting("server", "\"https://git13.corp.test\"");
+        storage::set("token-origin", "https://git13.corp.test").unwrap();
+        host.set_vcs_status(Some(status("main")));
+        host.set_vcs_remotes(&[("origin", "https://git13.corp.test/g/p.git")]);
+
+        const CE13_MR: &str = r#"{
+            "iid": 7, "title": "Legacy CE MR", "description": "Works on 13.8.8", "state": "opened",
+            "work_in_progress": false,
+            "source_project_id": 5, "target_project_id": 5,
+            "diff_refs": {"base_sha": "abcdef0", "head_sha": "abcdef1", "start_sha": "start"},
+            "source_branch": "feature", "target_branch": "main",
+            "author": {"id": 2, "username": "ann", "name": "Ann"},
+            "reviewers": null,
+            "web_url": "https://git13.corp.test/g/p/-/merge_requests/7",
+            "sha": "abc123",
+            "merge_status": "can_be_merged",
+            "has_conflicts": false,
+            "force_remove_source_branch": true, "squash": false,
+            "user": {"can_merge": true}
+        }"#;
+        host.on_fetch(|req| {
+            let path = req.url.strip_prefix("https://git13.corp.test").unwrap();
+            let mr = "/api/v4/projects/g%2Fp/merge_requests/7";
+            match (req.method.as_str(), path) {
+                ("GET", "/api/v4/user") => ok(r#"{"id": 1, "username": "me", "name": "Me"}"#),
+                ("GET", "/api/v4/projects/g%2Fp") => ok(r#"{"id": 5, "default_branch": "main"}"#),
+                ("GET", p) if p.starts_with("/api/v4/projects/g%2Fp/merge_requests?") => ok(&format!("[{CE13_MR}]")),
+                ("GET", p) if p.split('?').next() == Some(mr) => ok(CE13_MR),
+                ("GET", p) if p == format!("{mr}/approvals") => {
+                    Ok(HttpResponse { status: 404, headers: vec![], body: br#"{"error":"404 Not Found"}"#.to_vec() })
+                }
+                ("GET", p) if p == format!("{mr}/draft_notes") => {
+                    Ok(HttpResponse { status: 404, headers: vec![], body: br#"{"error":"404 Not Found"}"#.to_vec() })
+                }
+                ("GET", p) if p.starts_with(&format!("{mr}/diffs")) => {
+                    Ok(HttpResponse { status: 404, headers: vec![], body: br#"{"error":"404 Not Found"}"#.to_vec() })
+                }
+                ("GET", p) if p == format!("{mr}/changes") => ok(&format!(r#"{{"iid":7,"changes":{DIFFS}}}"#)),
+                ("GET", p) if p.starts_with(&format!("{mr}/discussions")) => ok(DISCUSSIONS),
+                ("POST", p) if p == format!("{mr}/discussions") => ok("{}"),
+                _ => Ok(HttpResponse { status: 404, headers: vec![], body: br#"{"error":"404 Not Found"}"#.to_vec() }),
+            }
+        });
+
+        let mut plugin = GitLab::default();
+        plugin.render(LIST, None, &host.invocation()).unwrap();
+        plugin.handle(LIST, ViewEvent::Select("mr:7".into()), &host.invocation()).unwrap();
+
+        // Overview: loads cleanly despite /approvals 404 and /draft_notes 404; Merge enabled via merge_status;
+        // Approve button hidden; "Add to my review" checkbox hidden; Comment button posts directly.
+        let overview = render_in(&mut plugin, Section::Overview, &host);
+        assert!(overview.toolbar.iter().any(|b| b.id == "merge" && b.enabled), "merge should be enabled via legacy merge_status");
+        assert!(!overview.toolbar.iter().any(|b| b.id == "approve"), "approve should be hidden on CE 13.8");
+        assert!(overview.toolbar.iter().any(|b| b.id == "comment" && b.label == "Comment"));
+        if let Body::Form(fields) = &overview.body {
+            assert!(!fields.iter().any(|f| f.key == AS_DRAFT_KEY), "draft checkbox should be hidden when unsupported");
+        } else {
+            panic!("expected overview form");
+        }
+
+        plugin.handle(DETAILS, ViewEvent::Field(COMMENT_KEY.into(), "Looks good!".into()), &host.invocation()).unwrap();
+        plugin.handle(DETAILS, ViewEvent::Button("comment".into()), &host.invocation()).unwrap();
+        assert!(writes(&host).iter().any(|(m, u, _)| m == "POST" && u.ends_with("/merge_requests/7/discussions")));
+        assert!(!writes(&host).iter().any(|(_, u, _)| u.contains("/draft_notes")));
+
+        // Changes: falls back from /diffs 404 to /changes, sets data-no-drafts, and posts inline comments directly.
+        let changes = changes_view(&mut plugin, &host).unwrap();
+        let Body::Html(html) = &changes.body else { panic!("expected changes html") };
+        assert!(html.contains("data-no-drafts"), "diff page should hide Add to Review when draft notes unsupported");
+        assert!(html.contains("src/a.rs"), "diff content should come from /changes fallback");
+
+        changes_message(
+            &mut plugin,
+            &host,
+            ViewEvent::Message(r#"{"type":"comment","oldPath":"src/a.rs","newPath":"src/a.rs","old":null,"new":4,"body":"Nice","draft":true,"anchor":"f0--4"}"#.into()),
+        )
+        .unwrap();
+        let posted = writes(&host);
+        let inline = posted.iter().rev().find(|(m, u, _)| m == "POST" && u.ends_with("/merge_requests/7/discussions")).unwrap();
+        assert!(inline.2.contains(r#""position_type":"text""#), "{}", inline.2);
+        assert!(inline.2.contains(r#""new_line":4"#), "{}", inline.2);
+        api::reset_compat();
+    }
 }

@@ -158,6 +158,7 @@ impl GitLab {
             (n, false) => format!("!{iid} · {n} of {MAX_DRAFTS} local drafts · head {}", &head[..head.len().min(12)]),
         };
         let selected = self.draft_selected.filter(|id| store.items.iter().any(|d| d.id == *id));
+        let submit_label = if api::supports_draft_notes() { "Submit All to Review" } else { "Post All Comments" };
         let mut view = View::new(Body::Other {
             kind: "resources".into(),
             data: json!({"columns": ["State", "File", "Line", "Comment"], "facets": [0, 1], "items": items}).to_string(),
@@ -165,7 +166,7 @@ impl GitLab {
         .button(Button::new("draft-add", "Add Draft").icon("add").enabled(!stale))
         .button(Button::new("draft-edit", "Edit").icon("edit").enabled(selected.is_some() && !stale))
         .button(Button::new("draft-delete", "Delete").icon("trash").enabled(selected.is_some()))
-        .button(Button::new("draft-submit", "Submit All to Review").icon("send").enabled(!store.items.is_empty() && !stale))
+        .button(Button::new("draft-submit", submit_label).icon("send").enabled(!store.items.is_empty() && !stale))
         .button(Button::new("draft-rebind", "Rebind to Current Head").icon("refresh").enabled(stale))
         .button(Button::new("draft-clear", "Clear All").icon("trash").enabled(!store.items.is_empty()));
         view = view.status(&status);
@@ -231,10 +232,15 @@ impl GitLab {
                     let diffs = self.diffs.as_ref().map(|(_, d)| d.clone()).unwrap_or_default();
                     let positions = store.items.iter().map(|d| position(&diffs, &refs, d)).collect::<Result<Vec<_>, _>>()?;
                     let api = api::Project(&project);
-                    let _task = host::begin_task("Sending drafts to your review", false);
+                    let use_draft_notes = api::supports_draft_notes();
+                    let _task = host::begin_task(if use_draft_notes { "Sending drafts to your review" } else { "Posting comments" }, false);
                     let mut failure = None;
                     for (draft, position) in store.items.clone().into_iter().zip(positions) {
-                        match api.create_draft(iid, &draft.text, Some(position), None) {
+                        let res = match use_draft_notes {
+                            true => api.create_draft(iid, &draft.text, Some(position), None),
+                            false => api.discuss(iid, &draft.text, Some(position)),
+                        };
+                        match res {
                             Ok(()) => store.delete(draft.id),
                             Err(e) => {
                                 failure = Some(e);

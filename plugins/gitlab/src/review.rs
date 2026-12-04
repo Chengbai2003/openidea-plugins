@@ -174,6 +174,8 @@ pub struct Page<'a> {
     pub anchor: Option<&'a str>,
     /// The short id of a single commit shown read-only: no viewed marks, no new comments.
     pub commit: Option<&'a str>,
+    /// Whether the GitLab server supports pending review draft notes (GitLab 15.10+).
+    pub draft_notes_supported: bool,
 }
 
 fn summary(iid: u64, files: usize) -> String {
@@ -195,8 +197,9 @@ fn commit_summary(iid: u64, commit: &str, files: usize) -> String {
 
 pub fn render_html(page: &Page) -> String {
     let read_only = if page.commit.is_some() { " data-read-only" } else { "" };
+    let no_drafts = if !page.draft_notes_supported { " data-no-drafts" } else { "" };
     let mut html =
-        format!("<style>{THEME_DEFAULTS}{CONTROLS}{STYLE}{}</style><body data-review-context=\"{}\" data-anchor=\"{}\"{read_only}>", crate::markdown::STYLE, escape(page.context), escape(page.anchor.unwrap_or("")));
+        format!("<style>{THEME_DEFAULTS}{CONTROLS}{STYLE}{}</style><body data-review-context=\"{}\" data-anchor=\"{}\"{read_only}{no_drafts}>", crate::markdown::STYLE, escape(page.context), escape(page.anchor.unwrap_or("")));
     let summary = match page.commit {
         Some(commit) => commit_summary(page.iid, commit, page.diffs.len()),
         None => summary(page.iid, page.diffs.len()),
@@ -345,8 +348,10 @@ function editor(afterRow, onSubmit) {
   document.querySelectorAll('tr.editor').forEach((r) => r.remove());
   const row = document.createElement('tr');
   row.className = 'editor comments';
-  row.innerHTML = '<td colspan="3"><textarea aria-label="Comment"></textarea><div class="error" role="alert" hidden></div>'
-    + '<button class="primary" data-draft="1">Add to Review</button><button data-draft="0">Comment Now</button><button data-cancel>Cancel</button></td>';
+  const buttons = document.body.dataset.noDrafts !== undefined
+    ? '<button class="primary" data-draft="0">Comment</button><button data-cancel>Cancel</button>'
+    : '<button class="primary" data-draft="1">Add to Review</button><button data-draft="0">Comment Now</button><button data-cancel>Cancel</button>';
+  row.innerHTML = '<td colspan="3"><textarea aria-label="Comment"></textarea><div class="error" role="alert" hidden></div>' + buttons + '</td>';
   afterRow.after(row);
   const text = row.querySelector('textarea');
   text.focus();
@@ -620,6 +625,7 @@ impl GitLab {
             viewed: &viewed,
             anchor: self.anchor.as_deref(),
             commit: None,
+            draft_notes_supported: api::supports_draft_notes(),
         };
 
         let mut view = View::new(Body::Html(render_html(&page)))
@@ -656,6 +662,7 @@ impl GitLab {
             viewed: &none,
             anchor: None,
             commit: Some(&commit.short_id),
+            draft_notes_supported: false,
         };
 
         Ok(View::new(Body::Html(render_html(&page)))
@@ -800,7 +807,7 @@ impl GitLab {
             }
         }
         let api = api::Project(&project);
-        let draft = message["draft"].as_bool() == Some(true);
+        let draft = message["draft"].as_bool() == Some(true) && api::supports_draft_notes();
         let _task = host::begin_task("Updating merge request", false);
         let result = match message["type"].as_str().unwrap_or("") {
             "comment" => {

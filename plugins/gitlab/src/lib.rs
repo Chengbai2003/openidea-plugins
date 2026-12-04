@@ -299,9 +299,26 @@ fn pipeline_label(status: &str) -> String {
     format!("Pipeline {label}")
 }
 
+fn legacy_merge_status_label(mr: &MergeRequest, status: &str) -> Option<String> {
+    let label = match status {
+        "can_be_merged" if mr.has_conflicts => "Merge conflicts",
+        "can_be_merged" if mr.is_draft() => return None,
+        "can_be_merged" => "Ready to merge",
+        "cannot_be_merged" if mr.has_conflicts => "Merge conflicts",
+        "cannot_be_merged" => "Cannot be merged",
+        "checking" | "unchecked" | "cannot_be_merged_recheck" => "Checking mergeability",
+        other => return Some(sentence(other)),
+    };
+
+    Some(label.into())
+}
+
 /// Mergeability and pipeline, next to the state badge.
 fn merge_status(mr: &MergeRequest) -> String {
-    let merge = mr.detailed_merge_status.as_deref().and_then(merge_status_label);
+    let merge = match mr.detailed_merge_status.as_deref() {
+        Some(status) => merge_status_label(status),
+        None => mr.merge_status.as_deref().and_then(|status| legacy_merge_status_label(mr, status)),
+    };
     let pipeline = mr.head_pipeline.as_ref().map(|p| pipeline_label(&p.status));
 
     merge.into_iter().chain(pipeline).collect::<Vec<_>>().join(" · ")
@@ -309,7 +326,7 @@ fn merge_status(mr: &MergeRequest) -> String {
 
 fn merge_request_icon(mr: &MergeRequest) -> &'static str {
     match mr.state.as_str() {
-        _ if mr.draft => "github-pr-draft",
+        _ if mr.is_draft() => "github-pr-draft",
         "merged" => "github-pr-merged",
         "closed" => "github-pr-closed",
         _ => "github-pr-open",
@@ -727,7 +744,7 @@ impl GitLab {
         let mut items = Vec::new();
         for mr in &self.list {
             let key = format!("mr:{}", mr.iid);
-            let draft = if mr.draft { "Draft · " } else { "" };
+            let draft = if mr.is_draft() { "Draft · " } else { "" };
             let detail = format!("{draft}{} · {} → {}", mr.author.username, mr.source_branch, mr.target_branch);
             let expanded = self.threads.contains_key(&mr.iid);
             let item = TreeItem::new(&key, &format!("!{} {}", mr.iid, mr.title)).icon(merge_request_icon(mr)).detail(&detail);
@@ -1019,9 +1036,10 @@ impl GitLab {
         let mr = &details.mr;
         let opened = mr.state == "opened";
         let comment = storage::get(COMMENT_KEY)?.unwrap_or_default();
-        let as_draft = preference(AS_DRAFT_KEY, true);
+        let draft_supported = api::supports_draft_notes();
+        let as_draft = draft_supported && preference(AS_DRAFT_KEY, true);
         let emoji = note_actions_enabled().then(|| self.emoji.clone().unwrap_or_else(|| safe::EMOJIS[0].to_owned()));
-        let fields = details_fields(details, thread.as_ref(), comment, as_draft, emoji);
+        let fields = details_fields(details, thread.as_ref(), comment, as_draft, draft_supported, emoji);
         let mut merge_hint = None;
         let mut view =
             View::new(Body::Form(fields)).button(Button::new("comment", comment_label(as_draft, thread.is_some())).icon("review-comment"));
@@ -1057,7 +1075,7 @@ impl GitLab {
             }
 
             let can_merge = mr.user.as_ref().is_some_and(|u| u.can_merge);
-            let mergeable = mr.detailed_merge_status.as_deref() == Some("mergeable");
+            let mergeable = mr.is_mergeable();
             let merge = match self.confirm == Some(format!("merge:{}", mr.iid)) {
                 true => {
                     let options: Vec<&str> = [(details.squash, "squash"), (details.remove_source_branch, "delete source branch")]
@@ -1133,7 +1151,7 @@ impl GitLab {
                 actions.push(("rerequest-review", "Re-request Review…"));
             }
 
-            actions.push(("draft", if mr.draft { "Mark as Ready" } else { "Mark as Draft" }));
+            actions.push(("draft", if mr.is_draft() { "Mark as Ready" } else { "Mark as Draft" }));
         }
 
         actions.extend([
@@ -1257,14 +1275,15 @@ impl GitLab {
                 }
 
                 let thread = self.thread(mr.iid).map(|t| t.id.clone());
-                match (preference(AS_DRAFT_KEY, true), thread) {
+                let as_draft = api::supports_draft_notes() && preference(AS_DRAFT_KEY, true);
+                match (as_draft, thread) {
                     (true, thread) => api.create_draft(mr.iid, &body, None, thread.as_deref())?,
                     (false, Some(thread)) => api.reply(mr.iid, &thread, &body)?,
                     (false, None) => api.discuss(mr.iid, &body, None)?,
                 }
 
                 storage::delete(COMMENT_KEY)?;
-                done(if preference(AS_DRAFT_KEY, true) { "Added to your review." } else { "Comment posted." })
+                done(if as_draft { "Added to your review." } else { "Comment posted." })
             }
             "submit" => {
                 api.publish_drafts(mr.iid)?;
@@ -1312,7 +1331,10 @@ impl GitLab {
             "unapprove" => api.unapprove(mr.iid).and_then(|_| done("Approval revoked.")),
             "merge" => api.merge(mr, details.remove_source_branch, details.squash).and_then(|_| done("Merged.")),
             "rebase" => api.rebase(mr.iid).and_then(|_| done("Rebase started.")),
-            "draft" => api.set_draft(mr.iid, !mr.draft).and_then(|_| done(if mr.draft { "Marked as ready." } else { "Marked as draft." })),
+            "draft" => {
+                let was_draft = mr.is_draft();
+                api.set_draft(mr.iid, !was_draft).and_then(|_| done(if was_draft { "Marked as ready." } else { "Marked as draft." }))
+            }
             "close" => api.set_state(mr.iid, "close").and_then(|_| done("Closed.")),
             "reopen" => api.set_state(mr.iid, "reopen").and_then(|_| done("Reopened.")),
             "review" => {
@@ -1369,23 +1391,34 @@ fn comment_label(as_draft: bool, reply: bool) -> &'static str {
 /// State, branches, author, mergeability, pipeline and approvals on one line.
 fn details_summary(details: &Details) -> String {
     let mr = &details.mr;
-    let state = match mr.draft {
+    let state = match mr.is_draft() {
         true => format!("{} · Draft", state_label(&mr.state)),
         false => state_label(&mr.state),
+    };
+    let approvals = match api::supports_approvals() || !details.approvals.approved_by.is_empty() {
+        true => approvals_text(&details.approvals),
+        false => String::new(),
     };
     let parts = [
         state,
         format!("{} → {}", mr.source_branch, mr.target_branch),
         mr.author.username.clone(),
         merge_status(mr),
-        approvals_text(&details.approvals),
+        approvals,
     ];
 
     parts.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" · ")
 }
 
 /// Only comment and merge options are editable; metadata is selectable text.
-fn details_fields(details: &Details, thread: Option<&Discussion>, comment: String, as_draft: bool, emoji: Option<String>) -> Vec<Field> {
+fn details_fields(
+    details: &Details,
+    thread: Option<&Discussion>,
+    comment: String,
+    as_draft: bool,
+    draft_supported: bool,
+    emoji: Option<String>,
+) -> Vec<Field> {
     let mut fields = Vec::new();
 
     if let Some(thread) = thread {
@@ -1396,7 +1429,9 @@ fn details_fields(details: &Details, thread: Option<&Discussion>, comment: Strin
 
     let label = if thread.is_some() { "Reply" } else { "Comment" };
     fields.push(Field::new(COMMENT_KEY, label, FieldValue::Multiline(comment)));
-    fields.push(Field::new(AS_DRAFT_KEY, "Add to my review (published when you submit the review)", FieldValue::Checkbox(as_draft)));
+    if draft_supported {
+        fields.push(Field::new(AS_DRAFT_KEY, "Add to my review (published when you submit the review)", FieldValue::Checkbox(as_draft)));
+    }
 
     if let Some(emoji) = emoji {
         fields.push(Field::new("emoji", "Reaction", FieldValue::Choice(safe::EMOJIS.map(str::to_owned).to_vec(), emoji)));
