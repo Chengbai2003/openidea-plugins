@@ -240,7 +240,7 @@ fn selection_scope(repo: &Repo) -> String {
 }
 
 fn relative_path<'a>(root: &str, path: &'a str) -> Option<&'a str> {
-    path.strip_prefix(root)?.strip_prefix(['/', '\\'])
+    path.strip_prefix(root.trim_end_matches(['/', '\\']))?.strip_prefix(['/', '\\'])
 }
 
 fn first_line(text: &str) -> String {
@@ -913,10 +913,13 @@ impl GitLab {
 
         let first = &thread.notes[0];
         if let Some((path, line)) = first.location() {
-            let repo = gitlab_project(ctx)?;
-            let opened = host::open_location(&format!("{}/{path}", repo.status.root), line.saturating_sub(1), 0);
-            if opened.is_ok() {
-                return Ok(());
+            if safe::repo_file_path(path).is_ok() {
+                let repo = gitlab_project(ctx)?;
+                let full = format!("{}/{path}", repo.status.root.trim_end_matches(['/', '\\']));
+                let opened = host::open_location(&full, line.saturating_sub(1), 0);
+                if opened.is_ok() {
+                    return Ok(());
+                }
             }
         }
 
@@ -1506,7 +1509,7 @@ fn file_link(ctx: &Invocation) -> Result<String, Error> {
 
 fn selected_link(ctx: &Invocation, path: &str) -> Result<String, Error> {
     let repo = file_repository(ctx, path)?;
-    let relative = match path == repo.status.root {
+    let relative = match workspace::same_root(path, &repo.status.root) {
         true => "",
         false => relative_path(&repo.status.root, path).ok_or("The selection is not in the repository.")?,
     };

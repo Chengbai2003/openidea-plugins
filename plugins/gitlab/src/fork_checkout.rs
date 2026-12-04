@@ -31,6 +31,7 @@ impl GitLab {
         let iid = self.checked_selection(&repo, ctx)?;
         let before = self.checked_merge_request(&repo, ctx, iid)?;
         let proof = identity(&before)?;
+        window_repository(&repo, ctx)?;
         clean(ctx, &repo.status.root)?;
         let branch = format!("review/mr-{iid}-{}", &proof.3[..12]);
         let repository = format!("{}/{}", crate::api::server(), repo.path);

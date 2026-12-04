@@ -5,9 +5,9 @@
 //! has no GitLab remote falls back to its only GitLab repository.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use openidea_plugin::host::storage;
+use openidea_plugin::host::{self, storage};
 use openidea_plugin::{Error, PickItem, Project, RepositoryStatus};
 
 use crate::api;
@@ -19,8 +19,26 @@ use crate::Repo;
 /// plugin's storage is shared by every window of the plugin instance.
 const SELECTED_KEY: &str = "workspace-repo";
 
-/// Child folders probed with `git` per discovery run; bigger workspaces keep one window per repository.
-const MAX_CHILDREN: usize = 32;
+/// Child repositories probed with `git` per discovery run.
+const MAX_CHILDREN: usize = 128;
+
+/// Maximum folder nesting depth scanned for non-submodule nested repositories (e.g. `a/b/c/d`).
+const MAX_DEPTH: usize = 4;
+
+/// Hard cap on `project.exists` probes per discovery run to stay comfortably within WASM CPU fuel.
+const MAX_EXISTS_PROBES: usize = 2048;
+
+/// Maximum entries consumed per `find_files` or ignored-directory scan.
+const MAX_SCAN_ENTRIES: usize = 4096;
+
+/// Maximum ignored container directories expanded via `git ls-files --others`.
+const MAX_IGNORED_DIRS: usize = 16;
+
+/// Maximum index entries inspected in `git ls-files --stage -z` when looking for `160000` gitlinks.
+const MAX_STAGE_ENTRIES: usize = 100_000;
+
+/// Heavy dependency/build directories never descended into when discovering child repositories.
+const SKIPPED_DIRS: &[&str] = &["node_modules", "target", "dist", "build", "vendor"];
 
 /// A GitLab repository of the workspace: the window's own or an independent one in a child folder.
 #[derive(Clone, Debug, PartialEq)]
@@ -138,14 +156,27 @@ pub fn pick_items(project: &Project, root: &str) -> Vec<PickItem> {
     repositories(project, root).iter().map(|repo| PickItem::new(&repo.root, &label(repo, root))).collect()
 }
 
-/// `path (place)` with the window's repository marked and child ones named by folder.
+/// `path (place)` with the window's repository marked and child ones named by their path relative to the workspace.
 fn label(repo: &WorkspaceRepo, window_root: &str) -> String {
     let place = match same_root(&repo.root, window_root) {
         true => "this window".to_owned(),
-        false => repo.root.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or(&repo.root).to_owned(),
+        false => relative_under(window_root, &repo.root).unwrap_or_else(|| {
+            repo.root.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or(&repo.root).to_owned()
+        }),
     };
 
     format!("{} ({place})", repo.path)
+}
+
+/// Relative path of `path` strictly under `root`, normalized with `/`.
+fn relative_under(root: &str, path: &str) -> Option<String> {
+    let root = root.trim_end_matches(['/', '\\']).replace('\\', "/");
+    let path = path.trim_end_matches(['/', '\\']).replace('\\', "/");
+    if root.is_empty() {
+        return None;
+    }
+
+    path.strip_prefix(&format!("{root}/")).filter(|rel| !rel.is_empty()).map(str::to_owned)
 }
 
 /// The workspace repository containing `path` (an editor file or selection), longest root first.
@@ -172,12 +203,13 @@ fn in_window_repository(project: &Project, path: &str) -> bool {
     let Ok(Some(status)) = project.vcs_status() else {
         return false;
     };
-    let root = status.root.replace('\\', "/");
-    if !within(&root, path) {
+    let root = status.root.trim_end_matches(['/', '\\']).replace('\\', "/");
+    let path = path.trim_end_matches(['/', '\\']).replace('\\', "/");
+    if !within(&root, &path) {
         return false;
     }
 
-    let mut dir = path;
+    let mut dir = path.as_str();
     while !same_root(dir, &root) {
         if project.exists(&format!("{dir}/.git")).unwrap_or(false) {
             return false;
@@ -209,14 +241,17 @@ pub fn with_live_commit(project: &Project, mut repo: Repo) -> Repo {
 /// Whether `root` is `path` itself or an ancestor of it, on either separator.
 pub fn within(root: &str, path: &str) -> bool {
     let root = root.trim_end_matches(['/', '\\']).replace('\\', "/");
-    let path = path.replace('\\', "/");
+    let path = path.trim_end_matches(['/', '\\']).replace('\\', "/");
+    if root.is_empty() {
+        return false;
+    }
 
     path == root || path.starts_with(&format!("{root}/"))
 }
 
-/// Equality of two repository roots, ignoring trailing separators.
+/// Equality of two repository roots, ignoring trailing separators and separator style.
 pub fn same_root(a: &str, b: &str) -> bool {
-    a.trim_end_matches(['/', '\\']) == b.trim_end_matches(['/', '\\'])
+    a.trim_end_matches(['/', '\\']).replace('\\', "/") == b.trim_end_matches(['/', '\\']).replace('\\', "/")
 }
 
 /// The window's repository (`origin` first, as git does) when it is on the configured GitLab server.
@@ -227,8 +262,11 @@ fn gitlab_remote(remotes: &[(String, String)]) -> Option<(String, String)> {
         .min_by_key(|(name, _)| name != "origin")
 }
 
-/// The window's repository, then the independent child repositories with a GitLab remote.
+/// The window's repository, then the independent child repositories (including nested ones and
+/// git submodules) with a GitLab remote.
 fn discover(project: &Project, root: &str) -> Vec<WorkspaceRepo> {
+    // A call gets 5×10⁹ fuel; running discovery under a task gives 12× fuel and 60 s on large monorepos.
+    let _task = host::begin_task("Discovering GitLab repositories", false);
     let root = root.trim_end_matches(['/', '\\']).to_owned();
     let mut repos = Vec::new();
 
@@ -243,45 +281,237 @@ fn discover(project: &Project, root: &str) -> Vec<WorkspaceRepo> {
         });
     }
 
-    let mut probed = 0;
-    for child in child_candidates(project, &root, status.as_ref().map(|status| status.root.as_str())) {
-        if probed >= MAX_CHILDREN {
+    let candidates = discover_candidates(project, &root, status.as_ref().map(|status| status.root.as_str()));
+    let mut children = Vec::new();
+    let mut discovered_git_dirs: Vec<String> = Vec::new();
+    let mut probed = 0usize;
+    let mut exists_probes = 0usize;
+    let mut denied = false;
+
+    // Phase 1: probe high-priority exact candidates (git submodules / gitlinks / `.git` files) first.
+    for child in &candidates.priority {
+        if probed >= MAX_CHILDREN || exists_probes >= MAX_EXISTS_PROBES {
             break;
         }
+        exists_probes += 1;
         if !project.exists(&format!("{child}/.git")).unwrap_or(false) {
             continue;
         }
+        discovered_git_dirs.push(child.clone());
         probed += 1;
-
-        let remotes = match child_remotes(project, &child) {
-            Ok(remotes) => remotes,
+        match probe_child(project, &root, child) {
+            Ok(Some(repo)) => children.push(repo),
+            Ok(None) => {}
             // Without the git permission child repositories stay undiscovered; the window's own still works.
-            Err(Error::Denied(_)) => break,
-            Err(_) => continue,
-        };
-        if let Some((remote, path)) = gitlab_remote(&remotes) {
-            let (branch, commit) = child_head(project, &child).unwrap_or((None, None));
-            repos.push(WorkspaceRepo { root: format!("{root}/{child}"), path, remote, branch, commit });
+            Err(Error::Denied(_)) => {
+                denied = true;
+                break;
+            }
+            Err(_) => {}
         }
     }
 
-    repos
-}
-
-/// Direct child folders that may hold an independent repository: every first-level
-/// folder the project index lists files under, plus the untracked and ignored
-/// folders of the window's own repository (child clones are usually ignored there).
-/// `repository_root` is that repository's root, which may be above the project root.
-fn child_candidates(project: &Project, root: &str, repository_root: Option<&str>) -> Vec<String> {
-    let mut names: Vec<String> = Vec::new();
-    for glob in ["*/*", "*/*/*"] {
-        for path in project.find_files(glob, 4096).unwrap_or_default() {
-            if let Some(name) = first_segment(&path, root) {
-                names.push(name.to_owned());
+    // Phase 2: probe scanned directory prefixes shallowest-first, skipping descendants of found git dirs.
+    if !denied {
+        for child in &candidates.scanned {
+            if probed >= MAX_CHILDREN || exists_probes >= MAX_EXISTS_PROBES {
+                break;
+            }
+            if discovered_git_dirs.iter().any(|dir| within(dir, child)) {
+                continue;
+            }
+            exists_probes += 1;
+            if !project.exists(&format!("{child}/.git")).unwrap_or(false) {
+                continue;
+            }
+            discovered_git_dirs.push(child.clone());
+            probed += 1;
+            match probe_child(project, &root, child) {
+                Ok(Some(repo)) => children.push(repo),
+                Ok(None) => {}
+                Err(Error::Denied(_)) => break,
+                Err(_) => {}
             }
         }
     }
 
+    children.sort_by(|a, b| a.root.cmp(&b.root));
+    repos.extend(children);
+    repos
+}
+
+fn probe_child(project: &Project, root: &str, child: &str) -> Result<Option<WorkspaceRepo>, Error> {
+    let remotes = child_remotes(project, child)?;
+    let Some((remote, path)) = gitlab_remote(&remotes) else {
+        return Ok(None);
+    };
+    let (branch, commit) = child_head(project, child).unwrap_or((None, None));
+    Ok(Some(WorkspaceRepo { root: format!("{root}/{child}"), path, remote, branch, commit }))
+}
+
+struct Candidates {
+    /// High-priority exact repository paths (git submodules, `160000` gitlinks, `.git` files, nested git dirs).
+    priority: Vec<String>,
+    /// Directory prefixes discovered via the project index and `git status`, ordered shallowest-first.
+    scanned: Vec<String>,
+}
+
+/// Whether a single path segment is hidden (starts with `.`) or a heavy build/dependency directory.
+fn is_skipped_segment(segment: &str) -> bool {
+    segment.is_empty() || segment.starts_with('.') || SKIPPED_DIRS.contains(&segment)
+}
+
+/// Normalizes a relative path to forward slashes without leading `./` or trailing `/`.
+fn normalize_relative(path: &str) -> String {
+    let mut path = path.replace('\\', "/");
+    while let Some(rest) = path.strip_prefix("./") {
+        path = rest.to_owned();
+    }
+    path.trim_matches('/').to_owned()
+}
+
+/// Whether `relative` is a safe, non-hidden, non-dependency candidate path.
+fn is_valid_candidate(relative: &str) -> bool {
+    !relative.is_empty()
+        && !relative.chars().any(char::is_control)
+        && relative.split('/').all(|segment| !is_skipped_segment(segment))
+}
+
+/// Strips `root` from `path` (when absolute under `root`) and returns the normalized project-relative path.
+fn relative_to_root(path: &str, root: &str) -> Option<String> {
+    let root_norm = root.trim_end_matches(['/', '\\']).replace('\\', "/");
+    let path_norm = path.replace('\\', "/");
+    let rel = if !root_norm.is_empty()
+        && let Some(rest) = path_norm.strip_prefix(&root_norm)
+    {
+        rest.strip_prefix('/')?
+    } else if path_norm.starts_with('/')
+        || (path_norm.as_bytes().get(1) == Some(&b':') && path_norm.as_bytes().first().is_some_and(u8::is_ascii_alphabetic))
+    {
+        return None;
+    } else {
+        path_norm.as_str()
+    };
+
+    let rel = normalize_relative(rel);
+    (!rel.is_empty()).then_some(rel)
+}
+
+/// Pushes valid directory prefixes of `relative` up to `max_depth`.
+/// Stops immediately when encountering a hidden or skipped directory segment.
+fn push_prefixes(out: &mut Vec<String>, relative: &str, include_last: bool, max_depth: usize) {
+    let segments: Vec<&str> = relative.split('/').filter(|s| !s.is_empty()).collect();
+    let dir_count = if include_last { segments.len() } else { segments.len().saturating_sub(1) };
+    let mut prefix = String::new();
+    for segment in segments.into_iter().take(dir_count.min(max_depth)) {
+        if is_skipped_segment(segment) || segment.chars().any(char::is_control) {
+            break;
+        }
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(segment);
+        out.push(prefix.clone());
+    }
+}
+
+/// Parses submodule `path = ...` entries from a `.gitmodules` file.
+fn parse_gitmodules(content: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut in_submodule = false;
+    for line in content.lines().take(10_000) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with(['#', ';']) {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            in_submodule = trimmed.to_ascii_lowercase().starts_with("[submodule") && trimmed.ends_with(']');
+            continue;
+        }
+        if !in_submodule {
+            continue;
+        }
+        let Some((key, value)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if !key.trim().eq_ignore_ascii_case("path") {
+            continue;
+        }
+        let value = value.trim();
+        let unquoted = match value.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            Some(inner) => inner,
+            None => value.split(['#', ';']).next().unwrap_or(value).trim(),
+        };
+        let normalized = normalize_relative(unquoted);
+        if is_valid_candidate(&normalized) {
+            paths.push(normalized);
+        }
+    }
+    paths
+}
+
+/// Extracts gitlink (`mode 160000`) paths from `git ls-files --stage -z` (or newline-separated) output.
+fn parse_gitlinks(output: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    for entry in output.split(['\0', '\n']).take(MAX_STAGE_ENTRIES) {
+        let Some(rest) = entry.strip_prefix("160000 ") else {
+            continue;
+        };
+        let Some((_, path)) = rest.split_once('\t') else {
+            continue;
+        };
+        let normalized = normalize_relative(path);
+        if is_valid_candidate(&normalized) {
+            paths.push(normalized);
+        }
+    }
+    paths
+}
+
+/// Discovers candidate child repository paths under `root`:
+/// - Source A (priority): `.gitmodules`, `git ls-files --stage -z` (`160000` gitlinks), and `**/.git` files.
+/// - Source B (scanned): project index files up to depth `MAX_DEPTH`, plus untracked/ignored paths from
+///   `git status --porcelain -z --ignored --untracked-files=normal` (with bounded expansion of ignored
+///   container directories such as `packages/`).
+fn discover_candidates(project: &Project, root: &str, repository_root: Option<&str>) -> Candidates {
+    let mut priority: Vec<String> = Vec::new();
+    let mut scanned: Vec<String> = Vec::new();
+
+    // Source A1: `.gitmodules` in the workspace root (zero subprocesses).
+    if repository_root.is_some_and(|repo| same_root(repo, root))
+        && let Ok(gitmodules) = project.read_file(".gitmodules")
+    {
+        priority.extend(parse_gitmodules(&gitmodules));
+    }
+
+    // Source A2: `git ls-files --stage -z` gitlinks (1 git call, arbitrary nesting depth).
+    if repository_root.is_some()
+        && let Ok(stage) = branch::git_ok(project, &["ls-files", "--stage", "-z"])
+    {
+        priority.extend(parse_gitlinks(&stage));
+    }
+
+    // Source A3: explicit `.git` files if indexed/exposed by the host.
+    for path in project.find_files("**/.git", 512).unwrap_or_default().into_iter().take(512) {
+        if let Some(rel) = relative_to_root(&path, root)
+            && let Some(dir) = rel.strip_suffix("/.git")
+            && is_valid_candidate(dir)
+        {
+            priority.push(dir.to_owned());
+        }
+    }
+
+    // Source B1: nested directories visible in the project index up to `MAX_DEPTH`.
+    for glob in ["*/*", "*/*/*", "*/*/*/*", "*/*/*/*/*"] {
+        for path in project.find_files(glob, MAX_SCAN_ENTRIES as u32).unwrap_or_default().into_iter().take(MAX_SCAN_ENTRIES) {
+            if let Some(rel) = relative_to_root(&path, root) {
+                push_prefixes(&mut scanned, &rel, false, MAX_DEPTH);
+            }
+        }
+    }
+
+    // Source B2: untracked and ignored entries in the window's repository.
+    let mut ignored_containers: Vec<String> = Vec::new();
     if let Some(repository_root) = repository_root
         && let Ok(status) = branch::git_ok(project, &["status", "--porcelain", "-z", "--ignored", "--untracked-files=normal"])
     {
@@ -294,22 +524,80 @@ fn child_candidates(project: &Project, root: &str, repository_root: Option<&str>
             if xy.contains(['R', 'C']) {
                 entries.next();
             }
-            let path = format!("{}/{path}", repository_root.trim_end_matches(['/', '\\']));
-            if within(root, &path)
-                && let Some(name) = first_segment(&path, root)
+            let is_dir = path.ends_with(['/', '\\']);
+            let abs = format!("{}/{path}", repository_root.trim_end_matches(['/', '\\']));
+            if within(root, &abs)
+                && let Some(rel) = relative_to_root(&abs, root)
             {
-                names.push(name.to_owned());
+                push_prefixes(&mut scanned, &rel, true, MAX_DEPTH);
+                if xy == "!!" && is_dir && is_valid_candidate(&rel) {
+                    ignored_containers.push(rel);
+                }
             }
         }
     }
 
-    names.retain(|name| !name.starts_with('.') && name != "..");
-    names.sort();
-    names.dedup();
-    names
+    // Source B3: bounded expansion of ignored container directories (e.g. `.gitignore` ignoring `packages/`).
+    ignored_containers.sort();
+    ignored_containers.dedup();
+    for dir in ignored_containers.into_iter().take(MAX_IGNORED_DIRS) {
+        if project.exists(&format!("{dir}/.git")).unwrap_or(false) {
+            continue;
+        }
+        let args = [
+            "ls-files",
+            "--others",
+            "--exclude=node_modules",
+            "--exclude=target",
+            "--exclude=dist",
+            "--exclude=build",
+            "--exclude=vendor",
+            "--exclude=.*",
+            "-z",
+            "--",
+            dir.as_str(),
+        ];
+        if let Ok(output) = branch::git_ok(project, &args) {
+            for entry in output.split('\0').filter(|entry| !entry.is_empty()).take(MAX_SCAN_ENTRIES) {
+                let is_dir = entry.ends_with(['/', '\\']);
+                let rel = normalize_relative(entry);
+                if !within(&dir, &rel) || same_root(&dir, &rel) {
+                    continue;
+                }
+                if is_dir {
+                    push_prefixes(&mut scanned, &rel, true, MAX_DEPTH);
+                    if is_valid_candidate(&rel) {
+                        priority.push(rel);
+                    }
+                } else {
+                    push_prefixes(&mut scanned, &rel, false, MAX_DEPTH);
+                }
+            }
+        }
+    }
+
+    priority.sort();
+    priority.dedup();
+    let priority_set: BTreeSet<String> = priority.iter().cloned().collect();
+
+    scanned.sort_by(|a, b| a.matches('/').count().cmp(&b.matches('/').count()).then_with(|| a.cmp(b)));
+    scanned.dedup();
+    scanned.retain(|path| !priority_set.contains(path));
+
+    Candidates { priority, scanned }
+}
+
+/// Combined candidate list for tests: high-priority candidates followed by shallowest-first scanned prefixes.
+#[cfg(test)]
+fn child_candidates(project: &Project, root: &str, repository_root: Option<&str>) -> Vec<String> {
+    let candidates = discover_candidates(project, root, repository_root);
+    let mut all = candidates.priority;
+    all.extend(candidates.scanned);
+    all
 }
 
 /// The first path segment of `path`, absolute under `root` or project-relative.
+#[cfg(test)]
 fn first_segment<'a>(path: &'a str, root: &str) -> Option<&'a str> {
     let relative = path.strip_prefix(root.trim_end_matches(['/', '\\'])).map(|rest| rest.trim_start_matches(['/', '\\'])).unwrap_or(path);
 
@@ -573,9 +861,265 @@ mod tests {
         let repos = [
             WorkspaceRepo { root: "/work".into(), path: "g/p".into(), remote: "origin".into(), branch: None, commit: None },
             WorkspaceRepo { root: "/work/svc-a".into(), path: "g/svc-a".into(), remote: "origin".into(), branch: None, commit: None },
+            WorkspaceRepo {
+                root: "/work/packages/frontend/retail-store-ordering-web".into(),
+                path: "retail-web/retail-store-ordering-web".into(),
+                remote: "origin".into(),
+                branch: None,
+                commit: None,
+            },
         ];
 
         assert_eq!(label(&repos[0], "/work"), "g/p (this window)");
         assert_eq!(label(&repos[1], "/work"), "g/svc-a (svc-a)");
+        assert_eq!(
+            label(&repos[2], "/work"),
+            "retail-web/retail-store-ordering-web (packages/frontend/retail-store-ordering-web)"
+        );
+    }
+
+    #[test]
+    fn discovers_nested_three_and_four_level_repositories() {
+        let host = MockHost::install().with_capabilities(CAPS);
+        host.set_project_root(Some("/work"));
+        host.set_vcs_status(Some(root_status("/work")));
+        host.set_vcs_remotes(&[("origin", "https://gitlab.com/ws/root.git")]);
+        host.add_dir("packages/frontend/web-a/.git");
+        host.add_file("packages/frontend/web-a/package.json", "{}");
+        host.add_file("packages/backend/svc-b/.git", "gitdir: ../../../.git/modules/svc-b\n");
+        host.add_file("packages/backend/svc-b/pom.xml", "<project/>");
+        host.add_dir("areas/retail/web/app-c/.git");
+        host.add_file("areas/retail/web/app-c/README.md", "hi");
+        host.add_file("packages/docs/notes.md", "plain folder");
+        host.on_process("git", |args, _| match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+            ["-C", "packages/frontend/web-a", "remote", "-v"] => {
+                git(Some(0), "origin\thttps://gitlab.com/retail-web/web-a.git (fetch)\n")
+            }
+            ["-C", "packages/frontend/web-a", "rev-parse", "--abbrev-ref", "HEAD"] => git(Some(0), "feat/ui\n"),
+            ["-C", "packages/frontend/web-a", "rev-parse", "HEAD"] => git(Some(0), "111aaa\n"),
+            ["-C", "packages/backend/svc-b", "remote", "-v"] => {
+                git(Some(0), "origin\thttps://gitlab.com/retail/svc-b.git (fetch)\n")
+            }
+            ["-C", "packages/backend/svc-b", "rev-parse", "--abbrev-ref", "HEAD"] => git(Some(0), "main\n"),
+            ["-C", "packages/backend/svc-b", "rev-parse", "HEAD"] => git(Some(0), "222bbb\n"),
+            ["-C", "areas/retail/web/app-c", "remote", "-v"] => {
+                git(Some(0), "origin\thttps://gitlab.com/retail/app-c.git (fetch)\n")
+            }
+            ["-C", "areas/retail/web/app-c", "rev-parse", "--abbrev-ref", "HEAD"] => git(Some(0), "develop\n"),
+            ["-C", "areas/retail/web/app-c", "rev-parse", "HEAD"] => git(Some(0), "333ccc\n"),
+            _ => git(Some(128), ""),
+        });
+
+        let project = project_of(&host);
+        let repos = repositories(&project, "/work");
+        let roots: Vec<&str> = repos.iter().map(|r| r.root.as_str()).collect();
+        assert_eq!(
+            roots,
+            [
+                "/work",
+                "/work/areas/retail/web/app-c",
+                "/work/packages/backend/svc-b",
+                "/work/packages/frontend/web-a",
+            ]
+        );
+        let labels: Vec<String> = pick_items(&project, "/work").into_iter().map(|i| i.label).collect();
+        assert_eq!(
+            labels,
+            [
+                "ws/root (this window)",
+                "retail/app-c (areas/retail/web/app-c)",
+                "retail/svc-b (packages/backend/svc-b)",
+                "retail-web/web-a (packages/frontend/web-a)",
+            ]
+        );
+    }
+
+    #[test]
+    fn discovers_git_submodules_via_ls_files_stage_and_gitmodules() {
+        let host = MockHost::install().with_capabilities(CAPS);
+        host.set_project_root(Some("/work"));
+        host.set_vcs_status(Some(root_status("/work")));
+        host.set_vcs_remotes(&[("origin", "https://gitlab.com/ws/store-ordering.git")]);
+        host.add_file(
+            ".gitmodules",
+            "[submodule \"packages/frontend/retail-store-ordering-web\"]\n\tpath = packages/frontend/retail-store-ordering-web\n\turl = git@gitlab.com:retail-web/retail-store-ordering-web.git\n",
+        );
+        // Submodules use a `.git` file (or dir) and may not have indexed files yet.
+        host.add_file("packages/frontend/retail-store-ordering-web/.git", "gitdir: ../../../.git/modules/web\n");
+        host.add_dir("a/b/c/d/deep-sub/.git");
+        // Uninitialized submodule has no `.git` and must be skipped.
+        host.add_dir("packages/uninit-sub");
+        let stage = concat!(
+            "100644 1111111111111111111111111111111111111111 0\tREADME.md\0",
+            "160000 2222222222222222222222222222222222222222 0\tpackages/frontend/retail-store-ordering-web\0",
+            "160000 3333333333333333333333333333333333333333 0\ta/b/c/d/deep-sub\0",
+            "160000 4444444444444444444444444444444444444444 0\tpackages/uninit-sub\0",
+        );
+        host.on_process("git", move |args, _| match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+            ["ls-files", "--stage", "-z"] => git(Some(0), stage),
+            ["-C", "packages/frontend/retail-store-ordering-web", "remote", "-v"] => {
+                git(Some(0), "origin\thttps://gitlab.com/retail-web/retail-store-ordering-web.git (fetch)\n")
+            }
+            ["-C", "a/b/c/d/deep-sub", "remote", "-v"] => {
+                git(Some(0), "origin\thttps://gitlab.com/retail/deep-sub.git (fetch)\n")
+            }
+            ["-C", "packages/uninit-sub", ..] => panic!("uninitialized submodule without .git must not be probed"),
+            _ => git(Some(128), ""),
+        });
+
+        let repos = repositories(&project_of(&host), "/work");
+        let paths: Vec<&str> = repos.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            ["ws/store-ordering", "retail/deep-sub", "retail-web/retail-store-ordering-web"]
+        );
+    }
+
+    #[test]
+    fn expands_ignored_container_directory_for_nested_repositories() {
+        let host = MockHost::install().with_capabilities(CAPS);
+        host.set_project_root(Some("/work"));
+        host.set_vcs_status(Some(root_status("/work")));
+        host.set_vcs_remotes(&[("origin", "https://gitlab.com/ws/root.git")]);
+        host.add_dir("packages/frontend/web-a/.git");
+        host.add_file("packages/backend/svc-b/.git", "gitdir: ../../../.git/modules/svc-b\n");
+        host.on_process("git", |args, _| match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+            ["status", "--porcelain", "-z", "--ignored", "--untracked-files=normal"] => git(Some(0), "!! packages/\0"),
+            [
+                "ls-files",
+                "--others",
+                "--exclude=node_modules",
+                "--exclude=target",
+                "--exclude=dist",
+                "--exclude=build",
+                "--exclude=vendor",
+                "--exclude=.*",
+                "-z",
+                "--",
+                "packages",
+            ] => git(Some(0), "packages/frontend/web-a/\0packages/backend/svc-b/README.md\0"),
+            ["-C", "packages/frontend/web-a", "remote", "-v"] => {
+                git(Some(0), "origin\thttps://gitlab.com/g/web-a.git (fetch)\n")
+            }
+            ["-C", "packages/backend/svc-b", "remote", "-v"] => {
+                git(Some(0), "origin\thttps://gitlab.com/g/svc-b.git (fetch)\n")
+            }
+            _ => git(Some(128), ""),
+        });
+
+        let repos = repositories(&project_of(&host), "/work");
+        let paths: Vec<&str> = repos.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(paths, ["ws/root", "g/svc-b", "g/web-a"]);
+    }
+
+    #[test]
+    fn skips_hidden_and_dependency_directories() {
+        let host = MockHost::install().with_capabilities(CAPS);
+        host.set_project_root(Some("/work"));
+        host.set_vcs_status(Some(root_status("/work")));
+        host.set_vcs_remotes(&[("origin", "https://gitlab.com/ws/root.git")]);
+        for bad in [
+            ".archify/run-1/evidence",
+            ".openidea/cache",
+            "packages/frontend/node_modules/some-pkg",
+            "packages/backend/svc/target",
+            "dist/bundle",
+            "build/out",
+            "vendor/lib",
+        ] {
+            host.add_dir(&format!("{bad}/.git"));
+            host.add_file(&format!("{bad}/README.md"), "x");
+        }
+        host.add_dir("packages/frontend/web-a/.git");
+        host.add_file("packages/frontend/web-a/README.md", "x");
+
+        let stage = concat!(
+            "160000 1111111111111111111111111111111111111111 0\t.archify/run-1/evidence\0",
+            "160000 2222222222222222222222222222222222222222 0\tpackages/frontend/node_modules/some-pkg\0",
+        );
+        host.on_process("git", move |args, _| match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+            ["ls-files", "--stage", "-z"] => git(Some(0), stage),
+            ["status", "--porcelain", "-z", "--ignored", "--untracked-files=normal"] => {
+                git(Some(0), "!! .archify/\0!! node_modules/\0!! target/\0!! dist/\0!! build/\0!! vendor/\0")
+            }
+            ["-C", "packages/frontend/web-a", "remote", "-v"] => {
+                git(Some(0), "origin\thttps://gitlab.com/g/web-a.git (fetch)\n")
+            }
+            ["-C", "packages/frontend/web-a", ..] => git(Some(128), ""),
+            ["-C", other, ..] => panic!("skipped directory must not be probed with git: {other}"),
+            _ => git(Some(128), ""),
+        });
+
+        let repos = repositories(&project_of(&host), "/work");
+        let paths: Vec<&str> = repos.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(paths, ["ws/root", "g/web-a"]);
+    }
+
+    #[test]
+    fn discovers_more_than_thirty_two_nested_child_repositories() {
+        let host = MockHost::install().with_capabilities(CAPS);
+        host.set_project_root(Some("/work"));
+        host.set_vcs_status(Some(root_status("/work")));
+        host.set_vcs_remotes(&[("origin", "https://gitlab.com/ws/local-life.git")]);
+
+        let mut stage = String::new();
+        for i in 1..=20 {
+            let fe = format!("packages/frontend/web-{i:02}");
+            let be = format!("packages/backend/svc-{i:02}");
+            host.add_file(&format!("{fe}/.git"), "gitdir: ../../../.git/modules/fe\n");
+            host.add_file(&format!("{be}/.git"), "gitdir: ../../../.git/modules/be\n");
+            stage.push_str(&format!("160000 {:040x} 0\t{fe}\0", i));
+            stage.push_str(&format!("160000 {:040x} 0\t{be}\0", 100 + i));
+        }
+
+        host.on_process("git", move |args, _| match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+            ["ls-files", "--stage", "-z"] => git(Some(0), &stage),
+            ["-C", child, "remote", "-v"] => {
+                let name = child.rsplit('/').next().unwrap();
+                git(Some(0), &format!("origin\thttps://gitlab.com/local-life/{name}.git (fetch)\n"))
+            }
+            _ => git(Some(128), ""),
+        });
+
+        let repos = repositories(&project_of(&host), "/work");
+        assert_eq!(repos.len(), 41, "window repo plus all 40 nested child repositories");
+        assert!(repos.iter().any(|r| r.path == "local-life/web-20"));
+        assert!(repos.iter().any(|r| r.path == "local-life/svc-20"));
+    }
+
+    #[test]
+    fn containing_matches_deepest_nested_repository_without_a_pick() {
+        let host = MockHost::install().with_capabilities(CAPS);
+        host.set_project_root(Some("/work"));
+        host.set_vcs_status(Some(root_status("/work")));
+        host.set_vcs_remotes(&[("origin", "https://gitlab.com/ws/store-ordering.git")]);
+        host.add_file("README.md", "root");
+        host.add_file("packages/frontend/retail-store-ordering-web/.git", "gitdir: ../../../.git/modules/web\n");
+        host.add_file("packages/frontend/retail-store-ordering-web/src/App.tsx", "export {}");
+        let stage = "160000 1111111111111111111111111111111111111111 0\tpackages/frontend/retail-store-ordering-web\0";
+        host.on_process("git", move |args, _| match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+            ["ls-files", "--stage", "-z"] => git(Some(0), stage),
+            ["-C", "packages/frontend/retail-store-ordering-web", "remote", "-v"] => {
+                git(Some(0), "origin\thttps://gitlab.com/retail-web/retail-store-ordering-web.git (fetch)\n")
+            }
+            ["-C", "packages/frontend/retail-store-ordering-web", "rev-parse", "--abbrev-ref", "HEAD"] => git(Some(0), "feat/order\n"),
+            ["-C", "packages/frontend/retail-store-ordering-web", "rev-parse", "HEAD"] => git(Some(0), "cafe999\n"),
+            _ => git(Some(128), ""),
+        });
+
+        let project = project_of(&host);
+        // File in root repo skips discovery when no pick is stored.
+        assert!(containing(&project, "/work/README.md").is_none());
+        assert!(host.process_runs().is_empty());
+
+        // File in 3-level nested repo is attributed to the nested repo, not root.
+        let nested = containing(&project, "/work/packages/frontend/retail-store-ordering-web/src/App.tsx").unwrap();
+        assert_eq!(nested.path, "retail-web/retail-store-ordering-web");
+        assert_eq!(nested.status.root, "/work/packages/frontend/retail-store-ordering-web");
+        assert_eq!(nested.status.commit.as_deref(), Some("cafe999"));
+
+        // Folder path with trailing slash also resolves to the nested repo.
+        let folder = containing(&project, "/work/packages/frontend/retail-store-ordering-web/").unwrap();
+        assert_eq!(folder.path, "retail-web/retail-store-ordering-web");
     }
 }

@@ -109,7 +109,7 @@ fn parse_last_commits(log: &str) -> BTreeMap<String, String> {
 
 /// Last commit of the merge request touching each file, from the local history;
 /// empty when the project has no git access or lacks the commits (files then count against the head).
-fn last_commits(ctx: &openidea_plugin::Invocation, refs: Option<&DiffRefs>) -> BTreeMap<String, String> {
+fn last_commits(ctx: &openidea_plugin::Invocation, repo_root: &str, refs: Option<&DiffRefs>) -> BTreeMap<String, String> {
     let (Some(project), Some(refs)) = (ctx.project(), refs) else {
         return BTreeMap::new();
     };
@@ -119,9 +119,18 @@ fn last_commits(ctx: &openidea_plugin::Invocation, refs: Option<&DiffRefs>) -> B
     }
 
     let range = format!("{}..{}", refs.base_sha, refs.head_sha);
-    let args = ["-c", "core.quotepath=off", "log", "--name-only", "--no-renames", "--format=%x01%H", "-n", "1000", &range];
+    let same_window = project
+        .vcs_status()
+        .ok()
+        .flatten()
+        .is_some_and(|status| crate::workspace::same_root(&status.root, repo_root));
+    let log = if repo_root.is_empty() || same_window {
+        git_ok(&project, &["-c", "core.quotepath=off", "log", "--name-only", "--no-renames", "--format=%x01%H", "-n", "1000", &range])
+    } else {
+        git_ok(&project, &["-C", repo_root, "-c", "core.quotepath=off", "log", "--name-only", "--no-renames", "--format=%x01%H", "-n", "1000", &range])
+    };
 
-    git_ok(&project, &args).map(|log| parse_last_commits(&log)).unwrap_or_default()
+    log.map(|log| parse_last_commits(&log)).unwrap_or_default()
 }
 
 /// What a file's viewed mark is compared with: its last commit, else the head.
@@ -503,7 +512,9 @@ impl GitLab {
             return Ok(View::message("Select a merge request in the GitLab window."));
         };
 
-        let project = gitlab_project(ctx)?.path;
+        let repo = gitlab_project(ctx)?;
+        let project = repo.path;
+        let repo_root = repo.status.root;
         self.ensure_details(&project, iid)?;
         self.ensure_diffs(&project, iid)?;
         let details = self.details.as_ref().ok_or("The merge request is not loaded; refresh it.")?;
@@ -514,7 +525,7 @@ impl GitLab {
         }
 
         let head = details.mr.diff_refs.as_ref().map(|r| r.head_sha.as_str()).unwrap_or("");
-        let commits = last_commits(ctx, details.mr.diff_refs.as_ref());
+        let commits = last_commits(ctx, &repo_root, details.mr.diff_refs.as_ref());
         let marks = viewed(&project, iid);
         let is_viewed = |path: &str| marks.get(path).is_some_and(|sha| sha == version(&commits, path, head));
         let done = files.iter().filter(|f| is_viewed(&f.new_path)).count();
@@ -542,7 +553,9 @@ impl GitLab {
 
     pub(crate) fn handle_files(&mut self, event: ViewEvent, ctx: &openidea_plugin::Invocation) -> Result<(), Error> {
         let Some(iid) = Self::selected() else { return Ok(()) };
-        let project = gitlab_project(ctx)?.path;
+        let repo = gitlab_project(ctx)?;
+        let project = repo.path;
+        let repo_root = repo.status.root;
         let context = self.review_context(ctx)?;
         let decode = |key: &str, prefix: &str| -> Result<Option<String>, Error> {
             let Some(payload) = key.strip_prefix(prefix).filter(|payload| payload.len() <= 2 * 1024 * 1024) else { return Ok(None); };
@@ -556,7 +569,7 @@ impl GitLab {
                 _ => ViewEvent::Button(key) }
         } else { event };
         let head = self.details.as_ref().and_then(|d| d.mr.diff_refs.clone());
-        let commits = || last_commits(ctx, head.as_ref());
+        let commits = || last_commits(ctx, &repo_root, head.as_ref());
         let head_sha = head.as_ref().map(|r| r.head_sha.clone()).unwrap_or_default();
         let listed: Vec<String> =
             self.diffs.as_ref().filter(|(i, _)| *i == iid).map(|(_, d)| d.iter().map(|f| f.new_path.clone()).collect()).unwrap_or_default();
@@ -600,7 +613,9 @@ impl GitLab {
             return Ok(View::message("Select a merge request in the GitLab window."));
         };
 
-        let project = gitlab_project(ctx)?.path;
+        let repo = gitlab_project(ctx)?;
+        let project = repo.path;
+        let repo_root = repo.status.root;
         self.ensure_details(&project, iid)?;
         self.ensure_diffs(&project, iid)?;
 
@@ -613,7 +628,7 @@ impl GitLab {
         let threads: Vec<Discussion> = self.threads.get(&iid).into_iter().flatten().filter(|d| !d.is_system()).cloned().collect();
         let head_sha = details.mr.diff_refs.as_ref().map(|r| r.head_sha.as_str()).unwrap_or("");
         let viewed = viewed(&project, iid);
-        let last_commits = last_commits(ctx, details.mr.diff_refs.as_ref());
+        let last_commits = last_commits(ctx, &repo_root, details.mr.diff_refs.as_ref());
         let page = Page {
             context: &context,
             iid,
@@ -753,7 +768,7 @@ impl GitLab {
         }
         match message["type"].as_str().unwrap_or("") {
             "open" => {
-                let path = format!("{}/{}", status.root, text("path"));
+                let path = format!("{}/{}", status.root.trim_end_matches(['/', '\\']), text("path"));
                 // The repository may be a child folder of this window's workspace; a nested project open on its own still owns its files.
                 let workspace = ctx.project().and_then(|project| project.root().ok()).unwrap_or_default();
                 let owner = host::project_of(&path).and_then(|project| project.root().ok()).unwrap_or_default();
@@ -770,7 +785,7 @@ impl GitLab {
             "viewed" => {
                 let head = details.mr.diff_refs.as_ref().map(|r| r.head_sha.clone()).unwrap_or_default();
                 let sha = (message["viewed"].as_bool() == Some(true)).then(|| {
-                    let commits = last_commits(ctx, details.mr.diff_refs.as_ref());
+                    let commits = last_commits(ctx, &status.root, details.mr.diff_refs.as_ref());
                     version(&commits, &text("path"), &head).to_owned()
                 });
                 set_viewed(&project, iid, &text("path"), sha)?;

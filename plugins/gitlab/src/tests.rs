@@ -5075,4 +5075,144 @@ mod workspace_selector {
         assert!(inline.2.contains(r#""new_line":4"#), "{}", inline.2);
         api::reset_compat();
     }
+
+    #[test]
+    fn nested_monorepo_submodules_work_end_to_end_for_review_diff_jump_and_links() {
+        let host = setup();
+        host.add_file(
+            ".gitmodules",
+            concat!(
+                "[submodule \"packages/frontend/retail-store-ordering-web\"]\n",
+                "\tpath = packages/frontend/retail-store-ordering-web\n",
+                "[submodule \"packages/backend/retail-store-ordering\"]\n",
+                "\tpath = packages/backend/retail-store-ordering\n",
+            ),
+        );
+        host.add_file("packages/frontend/retail-store-ordering-web/.git", "gitdir: ../../../.git/modules/web\n");
+        host.add_file("packages/frontend/retail-store-ordering-web/src/a.rs", "fn a() {}\n");
+        host.add_file("packages/backend/retail-store-ordering/.git", "gitdir: ../../../.git/modules/be\n");
+        host.add_file("packages/backend/retail-store-ordering/src/Main.java", "class Main {}\n");
+        host.add_dir(".archify/snap/evidence/.git");
+        host.add_file(".archify/snap/evidence/README.md", "hidden");
+
+        let stage = concat!(
+            "160000 1111111111111111111111111111111111111111 0\tpackages/frontend/retail-store-ordering-web\0",
+            "160000 2222222222222222222222222222222222222222 0\tpackages/backend/retail-store-ordering\0",
+        );
+        let fe_root = "/project/packages/frontend/retail-store-ordering-web";
+        let be_root = "/project/packages/backend/retail-store-ordering";
+        host.on_process("git", move |args, _| match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+            ["ls-files", "--stage", "-z"] => Ok(ProcessOutput { status: Some(0), stdout: stage.into(), stderr: String::new() }),
+            ["status", "--porcelain", "-z", "--ignored", "--untracked-files=normal"] => {
+                Ok(ProcessOutput { status: Some(0), stdout: "!! .archify/\0".into(), stderr: String::new() })
+            }
+            ["-C", "packages/frontend/retail-store-ordering-web", "remote", "-v"] => Ok(ProcessOutput {
+                status: Some(0),
+                stdout: "origin\thttps://gitlab.com/retail-web/retail-store-ordering-web.git (fetch)\n".into(),
+                stderr: String::new(),
+            }),
+            ["-C", "packages/frontend/retail-store-ordering-web", "rev-parse", "--abbrev-ref", "HEAD"] => {
+                Ok(ProcessOutput { status: Some(0), stdout: "feat/cart\n".into(), stderr: String::new() })
+            }
+            ["-C", "packages/frontend/retail-store-ordering-web", "rev-parse", "HEAD"] => {
+                Ok(ProcessOutput { status: Some(0), stdout: "fe1111\n".into(), stderr: String::new() })
+            }
+            ["-C", "packages/backend/retail-store-ordering", "remote", "-v"] => Ok(ProcessOutput {
+                status: Some(0),
+                stdout: "origin\thttps://gitlab.com/retail/retail-store-ordering.git (fetch)\n".into(),
+                stderr: String::new(),
+            }),
+            ["-C", "packages/backend/retail-store-ordering", "rev-parse", "--abbrev-ref", "HEAD"] => {
+                Ok(ProcessOutput { status: Some(0), stdout: "main\n".into(), stderr: String::new() })
+            }
+            ["-C", "packages/backend/retail-store-ordering", "rev-parse", "HEAD"] => {
+                Ok(ProcessOutput { status: Some(0), stdout: "be2222\n".into(), stderr: String::new() })
+            }
+            ["-C", root, "rev-parse", "HEAD"] if *root == be_root => {
+                Ok(ProcessOutput { status: Some(0), stdout: "be3333\n".into(), stderr: String::new() })
+            }
+            ["-C", root, "-c", "core.quotepath=off", "log", ..] if *root == fe_root => {
+                Ok(ProcessOutput { status: Some(0), stdout: "\u{1}abcdef1\nsrc/a.rs\n".into(), stderr: String::new() })
+            }
+            _ => Ok(ProcessOutput { status: Some(128), stdout: String::new(), stderr: "unexpected".into() }),
+        });
+
+        let fe_mr = MR
+            .replace("g/p", "retail-web/retail-store-ordering-web")
+            .replace(r#""sha": "abc123""#, r#""sha": "1111111111111111111111111111111111111111""#);
+        host.on_fetch(move |req| {
+            let path = req.url.strip_prefix("https://gitlab.com").unwrap_or("");
+            let prefix = "/api/v4/projects/retail-web%2Fretail-store-ordering-web";
+            match (req.method.as_str(), path.split('?').next()) {
+                ("GET", Some(p)) if p == prefix => ok(r#"{"id": 5, "default_branch": "main"}"#),
+                ("GET", Some(p)) if p == format!("{prefix}/merge_requests/7") => ok(&fe_mr),
+                ("GET", Some(p)) if p == format!("{prefix}/merge_requests/7/approvals") => {
+                    ok(r#"{"approved_by": [], "approvals_left": 1, "user_can_approve": true}"#)
+                }
+                ("GET", Some(p)) if p == format!("{prefix}/merge_requests/7/draft_notes") => ok("[]"),
+                ("GET", Some(p)) if p == format!("{prefix}/merge_requests/7/discussions") => ok(DISCUSSIONS),
+                ("GET", Some(p)) if p == format!("{prefix}/merge_requests/7/diffs") => ok(DIFFS),
+                ("GET", Some(p)) if p == format!("{prefix}/merge_requests") => ok(&format!("[{fe_mr}]")),
+                ("POST", Some(p)) if p == format!("{prefix}/merge_requests/7/discussions") => ok("{}"),
+                _ => gitlab(req),
+            }
+        });
+
+        let mut plugin = GitLab::default();
+        // Pick the 3-level nested frontend submodule via the Repository button.
+        host.answer_next_prompt(Some(&[fe_root]));
+        plugin.handle(LIST, ViewEvent::Button("repo".into()), &host.invocation()).unwrap();
+
+        let list = plugin.render(LIST, None, &host.invocation()).unwrap();
+        assert_eq!(list.status.as_deref(), Some("retail-web/retail-store-ordering-web · Assigned to me"));
+
+        // Select and expand MR !7, then jump from a diff discussion thread to the nested child file.
+        plugin.handle(LIST, ViewEvent::Select("mr:7".into()), &host.invocation()).unwrap();
+        plugin.handle(LIST, ViewEvent::Expand("mr:7".into()), &host.invocation()).unwrap();
+        plugin.handle(LIST, ViewEvent::Activate("d:7:d1".into()), &host.invocation()).unwrap();
+
+        // Open Changes, verify local file jump uses the nested child root and viewed log uses `-C <fe_root>`.
+        changes_view(&mut plugin, &host).unwrap();
+        changes_message(&mut plugin, &host, ViewEvent::Message(r#"{"type":"open","path":"src/a.rs","line":4}"#.into())).unwrap();
+        assert_eq!(
+            host.opened_locations(),
+            [
+                (format!("{fe_root}/src/a.rs"), 3, 0),
+                (format!("{fe_root}/src/a.rs"), 3, 0),
+            ]
+        );
+        assert!(
+            host.process_runs().iter().any(|r| r.args.starts_with(&["-C".into(), fe_root.into(), "-c".into(), "core.quotepath=off".into(), "log".into()])),
+            "expected git -C log in nested child repo: {:?}",
+            host.process_runs()
+        );
+
+        // Inline comment targets the selected nested child repository.
+        changes_message(
+            &mut plugin,
+            &host,
+            ViewEvent::Message(r#"{"type":"comment","oldPath":"src/a.rs","newPath":"src/a.rs","old":null,"new":4,"body":"LGTM","draft":false,"anchor":"f0--4"}"#.into()),
+        )
+        .unwrap();
+        assert!(
+            writes(&host).iter().any(|(m, u, _)| m == "POST" && u.contains("retail-web%2Fretail-store-ordering-web/merge_requests/7/discussions"))
+        );
+
+        // Open on GitLab & Copy Link from a file in the OTHER nested child repo resolve via longest-prefix containing() + live commit.
+        host.open_editor(&format!("{be_root}/src/Main.java"), "java", "class Main {}\n", &[]);
+        plugin.run_command("open-in-browser", &host.invocation(), None).unwrap();
+        plugin.run_command("copy-link", &host.invocation(), None).unwrap();
+        assert_eq!(
+            host.opened_urls(),
+            ["https://gitlab.com/retail/retail-store-ordering/-/blob/be3333/src/Main.java"]
+        );
+        assert_eq!(
+            host.clipboard().as_deref(),
+            Some("https://gitlab.com/retail/retail-store-ordering/-/blob/be3333/src/Main.java")
+        );
+
+        // CLI checkout on a picked nested child repo gives a clear own-window explanation instead of a dirty-worktree error.
+        let cli_err = plugin.run_command("checkout-source-cli", &host.invocation(), None).unwrap_err().to_string();
+        assert!(cli_err.contains("own window"), "{cli_err}");
+    }
 }
