@@ -38,12 +38,13 @@ The **Merge Requests** tab lists the project's merge requests as `!iid title`, w
 
 A workspace folder can hold several independent git repositories: the folder's own, plus clones in child folders.
 
-- **Repository** in the **Merge Requests** tab lists the GitLab repositories it finds (the window's own first) and switches the tab and **Details** to the one you pick. The status line shows its `group/name`.
+- **Repository** (shown as the currently selected repository's short name, with full `group/name` and path in its tooltip) opens a searchable picker listing all discovered GitLab repositories in the workspace (the window's own first, with full workspace-relative paths and branches) and switches **Merge Requests** and **Details** to the one you pick. When the active editor file belongs to another GitLab repository, a highlighted **Active file** shortcut is pinned at the top of the picker.
+- **GitLab: Switch to Active File's Repository** switches the Merge Requests panel straight to the GitLab repository containing the currently open editor file.
 - Without a pick, the window's own repository is shown. When the window's repository has no remote on the GitLab server, the workspace's only GitLab repository is used; with several, the tab asks you to pick one.
 - **GitLab: Open on GitLab** and **GitLab: Copy Link** use the repository containing the file, whichever one the tab shows.
 - **Check Out Branch**, worktrees and **GitLab: Create Merge Request** run git in the window's own repository only. For a child repository, open its folder in its own window.
 - **GitLab: Show Current Branch's Merge Request** switches back to the window's own repository.
-- Child folders are found from the project index and the folders git ignores or doesn't track. Up to 32 child repositories are read.
+- Child folders and submodules are discovered from `.gitmodules`, `git ls-files --stage`, the project index and ignored/untracked folders (up to 128 child repositories).
 
 ### Review a merge request
 
@@ -210,6 +211,7 @@ Find them in Search Everywhere › Actions (⇧⇧) under **GitLab**; bind keys 
 | **GitLab: Create Access Token** | Opens GitLab's token page with name and scopes filled in. | Tool window button |
 | **GitLab: Re-request Review…** | Picks an assigned reviewer, confirms, and asks GitLab for a new review. Cancelling sends nothing. | Details › **More…** |
 | **GitLab: Check Out Merge Request Source (glab)…** | Checks out the merge request's source branch with `glab` in a terminal. | — |
+| **GitLab: Switch to Active File's Repository** | Switches the Merge Requests panel to the GitLab repository containing the focused editor file. | — |
 
 **GitLab: Check Out Merge Request Source (glab)…** in detail: it needs a clean working tree and saved editors. It asks you to confirm the merge request, source branch and new local branch. Then it opens a terminal running `glab mr checkout <iid> --repo https://gitlab.com/<target> --branch review/mr-<iid>-<head-prefix>` (any glab 1.x; no `--force`). It may update branch tracking and configuration, and prompt about conflicts. This is a source-branch checkout, not an exact-head snapshot. Stop cancels the process, but fetched refs and configuration may remain.
 

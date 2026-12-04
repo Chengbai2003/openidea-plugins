@@ -768,10 +768,12 @@ impl GitLab {
             false => Body::Tree(items),
         };
         let events = if preference(EVENTS_KEY, true) { "Hide Events" } else { "Show Events" };
+        let repo_label = workspace::button_label(Some(&repo));
+        self.post_repo_meta(Some(&repo), ctx);
 
         Ok(View::new(body)
             .button(Button::new("refresh", "Refresh").icon("refresh"))
-            .button(Button::new("repo", "Repository").icon("module"))
+            .button(Button::new("repo", &repo_label).icon("module"))
             .button(Button::new("filter", &filter_button_label(filter, &extra)).icon("filter"))
             .button(Button::new("events", events).icon("github-timeline"))
             .status(&format!("{} · {}", repo.path, filter_label(filter))))
@@ -782,10 +784,119 @@ impl GitLab {
         let message = error.to_string();
         let mut view = with_share_offer(View::message(&message).button(Button::new("refresh", "Refresh").icon("refresh")), &message);
         if ctx.project().is_some_and(|project| workspace::pickable(&project)) {
-            view = view.button(Button::new("repo", "Repository").icon("module"));
+            self.post_repo_meta(None, ctx);
+            view = view.button(Button::new("repo", &workspace::button_label(None)).icon("module"));
         }
 
         view
+    }
+
+    fn post_repo_meta(&self, repo: Option<&Repo>, ctx: &Invocation) {
+        let Some(frame) = self.content_origin_frame.as_deref().filter(|frame| content_tabs::valid_frame_id(frame)) else {
+            return;
+        };
+        let workspace_root = ctx.project().and_then(|project| project.root().ok());
+        let label = workspace::button_label(repo);
+        let tooltip = workspace::button_tooltip(repo, workspace_root.as_deref());
+        let payload = serde_json::json!({
+            "label": label,
+            "tooltip": tooltip,
+            "path": repo.map(|r| r.path.as_str()),
+            "place": repo.and_then(|r| workspace_root.as_deref().map(|root| workspace::place(&r.status.root, root))),
+            "root": repo.map(|r| r.status.root.as_str()),
+        });
+        let message = serde_json::json!({
+            "channel": "gitlab-repo-meta",
+            "frameId": frame,
+            "payload": payload,
+        });
+        let _ = host::post_view_message(LIST, &message.to_string());
+    }
+
+    fn select_workspace_repo(
+        &mut self,
+        project: &openidea_plugin::Project,
+        workspace_root: &str,
+        picked: &str,
+    ) -> Result<workspace::WorkspaceRepo, Error> {
+        let mut repos = workspace::repositories(project, workspace_root);
+        let chosen = match repos.iter().find(|repo| workspace::same_root(&repo.root, picked)).cloned() {
+            Some(repo) => repo,
+            None => {
+                workspace::forget();
+                repos = workspace::repositories(project, workspace_root);
+                repos
+                    .into_iter()
+                    .find(|repo| workspace::same_root(&repo.root, picked))
+                    .ok_or_else(|| Error::from("The selected repository is no longer available in this workspace."))?
+            }
+        };
+
+        let window_root = project.vcs_status()?.map(|status| status.root).unwrap_or_default();
+        match workspace::same_root(&chosen.root, &window_root) {
+            true => workspace::select(workspace_root, None)?,
+            false => workspace::select(workspace_root, Some(&chosen.root))?,
+        }
+        self.reset();
+        self.list.clear();
+        self.cache_scope = None;
+        refresh_mr_view(LIST);
+        refresh_mr_view(DETAILS);
+        Ok(chosen)
+    }
+
+    fn handle_repo_picker_message(&mut self, view: &str, event: &ViewEvent, ctx: &Invocation) -> Result<bool, Error> {
+        let ViewEvent::Message(raw) = event else {
+            return Ok(false);
+        };
+        if !matches!(view, LIST | DETAILS) || raw.len() > 64 * 1024 {
+            return Ok(false);
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+            return Ok(false);
+        };
+        if value["channel"] != "gitlab-repo-select" {
+            return Ok(false);
+        }
+        if !value["frameId"].as_str().is_some_and(content_tabs::valid_frame_id) {
+            return Ok(true);
+        }
+        let Some(picked) = value["root"].as_str().filter(|root| !root.is_empty() && root.len() <= 4096 && !root.chars().any(char::is_control))
+        else {
+            return Ok(true);
+        };
+
+        let result = (|| -> Result<(), Error> {
+            let project = ctx.project().ok_or("No project is open.")?;
+            let workspace_root = project.root()?;
+            self.select_workspace_repo(&project, &workspace_root, picked)?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            host::notify(NotificationLevel::Warning, "GitLab", &error.to_string());
+        }
+        Ok(true)
+    }
+
+    fn switch_to_active_file_repository(&mut self, ctx: &Invocation) -> Result<Option<String>, Error> {
+        let editor = ctx.editor().ok_or("No file is open in the editor.")?;
+        let file_path = editor.path();
+        let project = ctx.project().ok_or("No project is open.")?;
+        let workspace_root = project.root().map_err(|error| {
+            ui_kit::denied::map(error, "Switching to the active file's repository", "project.read", "GitLab")
+        })?;
+        let target = workspace::repo_for_file(&project, &workspace_root, &file_path)
+            .ok_or("The active file is not inside a GitLab repository in this workspace.")?;
+        let place = workspace::place(&target.status.root, &workspace_root);
+
+        if workspace::resolve(&project).ok().is_some_and(|current| workspace::same_root(&current.status.root, &target.status.root)) {
+            let _ = ui_kit::web::reveal_view(LIST, include_str!("ui_config.json"));
+            return Ok(Some(format!("Already showing {} ({place}).", target.path)));
+        }
+
+        self.select_workspace_repo(&project, &workspace_root, &target.status.root)?;
+        let _ = ui_kit::web::reveal_view(LIST, include_str!("ui_config.json"));
+        Ok(Some(format!("Switched GitLab repository to {} ({place}).", target.path)))
     }
 
     fn handle_list(&mut self, event: ViewEvent, ctx: &Invocation) -> Result<(), Error> {
@@ -804,6 +915,21 @@ impl GitLab {
                 let project = ctx.project().ok_or("No project is open.")?;
                 let root = project.root()?;
                 workspace::forget();
+                if let Some(frame) = self.content_origin_frame.clone().filter(|frame| content_tabs::valid_frame_id(frame)) {
+                    let active_file = ctx.editor().map(|editor| editor.path());
+                    let payload = workspace::picker_payload(&project, &root, active_file.as_deref());
+                    if payload.items.is_empty() {
+                        return Err("This workspace has no GitLab repositories to pick from.".into());
+                    }
+                    let message = serde_json::json!({
+                        "channel": "gitlab-repo-picker",
+                        "frameId": frame,
+                        "payload": payload,
+                    });
+                    host::post_view_message(LIST, &message.to_string())?;
+                    return Ok(());
+                }
+
                 let items = workspace::pick_items(&project, &root);
                 if items.is_empty() {
                     return Err("This workspace has no GitLab repositories to pick from.".into());
@@ -1687,6 +1813,7 @@ impl Plugin for GitLab {
             "open-existing-merge-request-worktree" => return self.open_existing_worktree(ctx),
             "update-merge-request-branch" => return self.update_merge_request_branch(ctx),
             "create-merge-request" => return self.create_merge_request(ctx),
+            "switch-to-active-file-repository" => return self.switch_to_active_file_repository(ctx),
             _ => return Err(Error::NotFound(format!("command {id}"))),
         }
 
@@ -2466,6 +2593,9 @@ impl Views for GitLab {
         let _interactive = api::Interactive::start();
         self.ensure_account()?;
         if self.handle_content_action(view, &event, ctx)? {
+            return Ok(());
+        }
+        if self.handle_repo_picker_message(view, &event, ctx)? {
             return Ok(());
         }
         let incoming_frame = content_tabs::origin_frame(&event);

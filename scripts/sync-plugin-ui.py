@@ -78,7 +78,10 @@ def assets(name):
             data['hub.html'] = data['hub.html'].replace('<script src="./legacy.js"></script>', '<script src="./runtime-controls.js"></script><script src="./legacy.js"></script>')
     if name == 'gitlab':
         data['content-tabs.js'] = (ROOT/'plugins/gitlab/src/content-tabs.js').read_text()
-        data['hub.html'] = data['hub.html'].replace('<script src="./legacy.js"></script>', '<script src="./content-tabs.js"></script><script src="./legacy.js"></script>')
+        data['repo-picker.js'] = (ROOT/'plugins/gitlab/src/repo-picker.js').read_text()
+        data['repo-picker.css'] = (ROOT/'plugins/gitlab/src/repo-picker.css').read_text()
+        data['hub.html'] = data['hub.html'].replace('<link rel="stylesheet" href="./hub.css">', '<link rel="stylesheet" href="./hub.css"><link rel="stylesheet" href="./repo-picker.css">')
+        data['hub.html'] = data['hub.html'].replace('<script src="./legacy.js"></script>', '<script src="./content-tabs.js"></script><script src="./repo-picker.js"></script><script src="./legacy.js"></script>')
         source = (ROOT/'plugins/gitlab/src/review.rs').read_text()
         script = re.search(r'const SCRIPT: &str = r#"([\s\S]*?)"#;',source)
         if script:

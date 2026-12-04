@@ -5256,4 +5256,222 @@ mod workspace_selector {
         assert_eq!(host.requests().len(), 2);
         assert!(host.requests()[1].url.contains("/merge_requests?"));
     }
+
+    #[test]
+    fn repository_button_label_shows_selected_repo_name_and_falls_back_when_unresolved() {
+        let host = multi_repo();
+        let mut plugin = GitLab::default();
+
+        let view = plugin.render(LIST, None, &host.invocation()).unwrap();
+        let repo_btn = view.toolbar.iter().find(|b| b.id == "repo").unwrap();
+        assert_eq!(repo_btn.label, "p");
+
+        workspace::select("/project", Some("/project/svc-a")).unwrap();
+        let child_view = plugin.render(LIST, None, &host.invocation()).unwrap();
+        let child_btn = child_view.toolbar.iter().find(|b| b.id == "repo").unwrap();
+        assert_eq!(child_btn.label, "svc-a");
+
+        // Multiple child repos with no pick and no window GitLab remote falls back to "Repository".
+        workspace::select("/project", None).unwrap();
+        host.set_vcs_remotes(&[("origin", "git@github.com:x/y.git")]);
+        host.add_dir("svc-b/.git");
+        host.add_file("svc-b/README.md", "x");
+        host.on_process("git", |args, _| match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+            ["-C", child, "remote", "-v"] => Ok(ProcessOutput {
+                status: Some(0),
+                stdout: format!("origin\thttps://gitlab.com/g/{child}.git (fetch)\n"),
+                stderr: String::new(),
+            }),
+            _ => Ok(ProcessOutput { status: Some(128), stdout: String::new(), stderr: String::new() }),
+        });
+        workspace::forget();
+        let unavailable = plugin.render(LIST, None, &host.invocation()).unwrap();
+        let fallback_btn = unavailable.toolbar.iter().find(|b| b.id == "repo").unwrap();
+        assert_eq!(fallback_btn.label, "Repository");
+    }
+
+    #[test]
+    fn webview_repo_button_opens_searchable_picker_and_select_switches_repository() {
+        let host = multi_repo();
+        let mut plugin = GitLab::default();
+        let frame = "0123456789abcdef0123456789abcdef";
+
+        // Initial packaged ui-kit render posts gitlab-repo-meta with label and full tooltip.
+        let render_req = serde_json::json!({
+            "channel": "ui-kit",
+            "frameId": frame,
+            "sequence": 1,
+            "project": "/project",
+            "op": "render",
+            "targetView": LIST
+        });
+        plugin.handle(LIST, ViewEvent::Message(render_req.to_string()), &host.invocation()).unwrap();
+        let meta_msg = host
+            .view_messages()
+            .into_iter()
+            .filter_map(|(_, raw)| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .find(|v| v["channel"] == "gitlab-repo-meta" && v["frameId"] == frame)
+            .expect("expected gitlab-repo-meta message");
+        assert_eq!(meta_msg["payload"]["label"], "p");
+        assert_eq!(meta_msg["payload"]["tooltip"], "g/p (this window)");
+
+        // Open an editor file inside svc-a, then click the repo button from the WebView.
+        host.open_editor("/project/svc-a/src/a.rs", "rust", "fn a() {}", &[]);
+        let repo_click = serde_json::json!({
+            "channel": "ui-kit",
+            "frameId": frame,
+            "sequence": 2,
+            "project": "/project",
+            "targetView": LIST,
+            "op": "event",
+            "event": { "kind": "button", "key": "repo" }
+        });
+        plugin.handle(LIST, ViewEvent::Message(repo_click.to_string()), &host.invocation()).unwrap();
+        let picker_msg = host
+            .view_messages()
+            .into_iter()
+            .filter_map(|(_, raw)| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .find(|v| v["channel"] == "gitlab-repo-picker" && v["frameId"] == frame)
+            .expect("expected gitlab-repo-picker payload");
+        assert_eq!(picker_msg["payload"]["currentRoot"], "/project");
+        assert_eq!(picker_msg["payload"]["activeFileRepo"]["root"], "/project/svc-a");
+        assert_eq!(picker_msg["payload"]["activeFileRepo"]["place"], "svc-a");
+        let items = picker_msg["payload"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["selected"], true);
+        assert_eq!(items[1]["name"], "svc-a");
+        assert_eq!(items[1]["path"], "g/svc-a");
+        assert_eq!(items[1]["branch"], "main");
+
+        // Selecting svc-a from the WebView dialog switches the workspace pick and refreshes views.
+        let select_msg = serde_json::json!({
+            "channel": "gitlab-repo-select",
+            "frameId": frame,
+            "root": "/project/svc-a"
+        });
+        plugin.handle(LIST, ViewEvent::Message(select_msg.to_string()), &host.invocation()).unwrap();
+        assert_eq!(workspace::selected("/project").as_deref(), Some("/project/svc-a"));
+        assert!(host.view_messages().iter().any(|(_, raw)| raw.contains(r#""channel":"ui-kit-refresh""#)));
+
+        // Next packaged render updates button label and tooltip to svc-a.
+        let render_req2 = serde_json::json!({
+            "channel": "ui-kit",
+            "frameId": frame,
+            "sequence": 3,
+            "project": "/project",
+            "op": "render",
+            "targetView": LIST
+        });
+        plugin.handle(LIST, ViewEvent::Message(render_req2.to_string()), &host.invocation()).unwrap();
+        let meta_after = host
+            .view_messages()
+            .into_iter()
+            .rev()
+            .filter_map(|(_, raw)| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .find(|v| v["channel"] == "gitlab-repo-meta" && v["frameId"] == frame)
+            .expect("expected updated gitlab-repo-meta");
+        assert_eq!(meta_after["payload"]["label"], "svc-a");
+        assert_eq!(meta_after["payload"]["tooltip"], "g/svc-a (svc-a)");
+
+        // Unlisted / forged roots from WebView are rejected and leave selection intact.
+        let bad_select = serde_json::json!({
+            "channel": "gitlab-repo-select",
+            "frameId": frame,
+            "root": "/outside/forged-repo"
+        });
+        plugin.handle(LIST, ViewEvent::Message(bad_select.to_string()), &host.invocation()).unwrap();
+        assert_eq!(workspace::selected("/project").as_deref(), Some("/project/svc-a"));
+        assert!(host.notifications().iter().any(|n| n.body.contains("no longer available")));
+
+        // Selecting the window repo clears the stored pick.
+        let back_select = serde_json::json!({
+            "channel": "gitlab-repo-select",
+            "frameId": frame,
+            "root": "/project"
+        });
+        plugin.handle(LIST, ViewEvent::Message(back_select.to_string()), &host.invocation()).unwrap();
+        assert_eq!(workspace::selected("/project"), None);
+    }
+
+    #[test]
+    fn webview_repo_picker_works_from_unavailable_multi_child_view() {
+        let host = multi_repo();
+        host.set_vcs_remotes(&[("origin", "git@github.com:x/y.git")]);
+        host.add_dir("svc-b/.git");
+        host.add_file("svc-b/README.md", "x");
+        host.on_process("git", |args, _| match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+            ["-C", child, "remote", "-v"] => Ok(ProcessOutput {
+                status: Some(0),
+                stdout: format!("origin\thttps://gitlab.com/g/{child}.git (fetch)\n"),
+                stderr: String::new(),
+            }),
+            _ => Ok(ProcessOutput { status: Some(128), stdout: String::new(), stderr: String::new() }),
+        });
+        let mut plugin = GitLab::default();
+        let frame = "fedcba9876543210fedcba9876543210";
+
+        let repo_click = serde_json::json!({
+            "channel": "ui-kit",
+            "frameId": frame,
+            "sequence": 1,
+            "project": "/project",
+            "targetView": LIST,
+            "op": "event",
+            "event": { "kind": "button", "key": "repo" }
+        });
+        plugin.handle(LIST, ViewEvent::Message(repo_click.to_string()), &host.invocation()).unwrap();
+        let picker_msg = host
+            .view_messages()
+            .into_iter()
+            .filter_map(|(_, raw)| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .find(|v| v["channel"] == "gitlab-repo-picker" && v["frameId"] == frame)
+            .expect("expected picker payload from unavailable view");
+        assert!(picker_msg["payload"]["currentRoot"].is_null());
+        assert_eq!(picker_msg["payload"]["items"].as_array().unwrap().len(), 2);
+
+        let select_msg = serde_json::json!({
+            "channel": "gitlab-repo-select",
+            "frameId": frame,
+            "root": "/project/svc-a"
+        });
+        plugin.handle(LIST, ViewEvent::Message(select_msg.to_string()), &host.invocation()).unwrap();
+        assert_eq!(workspace::selected("/project").as_deref(), Some("/project/svc-a"));
+    }
+
+    #[test]
+    fn switch_to_active_file_repository_command_switches_and_handles_edge_cases() {
+        let host = multi_repo();
+        let mut plugin = GitLab::default();
+
+        // No editor open returns a clear error.
+        let no_editor = plugin.run_command("switch-to-active-file-repository", &host.invocation(), None).unwrap_err().to_string();
+        assert!(no_editor.contains("No file is open"), "{no_editor}");
+
+        // Single-repo / window-file fast path: already showing window repo with zero git discovery.
+        host.open_editor("/project/README.md", "markdown", "# root", &[]);
+        let already = plugin.run_command("switch-to-active-file-repository", &host.invocation(), None).unwrap().unwrap();
+        assert_eq!(already, "Already showing g/p (this window).");
+        assert!(host.process_runs().is_empty(), "single-repo fast path must not spawn git");
+
+        // Active file in nested child repo switches to that child.
+        host.open_editor("/project/svc-a/src/a.rs", "rust", "fn a() {}", &[]);
+        let switched = plugin.run_command("switch-to-active-file-repository", &host.invocation(), None).unwrap().unwrap();
+        assert_eq!(switched, "Switched GitLab repository to g/svc-a (svc-a).");
+        assert_eq!(workspace::selected("/project").as_deref(), Some("/project/svc-a"));
+
+        // Running again on the same child repo reports already showing.
+        let again = plugin.run_command("switch-to-active-file-repository", &host.invocation(), None).unwrap().unwrap();
+        assert_eq!(again, "Already showing g/svc-a (svc-a).");
+
+        // Switching back to a root file clears the child pick.
+        host.open_editor("/project/README.md", "markdown", "# root", &[]);
+        let back = plugin.run_command("switch-to-active-file-repository", &host.invocation(), None).unwrap().unwrap();
+        assert_eq!(back, "Switched GitLab repository to g/p (this window).");
+        assert_eq!(workspace::selected("/project"), None);
+
+        // File outside the workspace reports a clear error.
+        host.open_editor("/outside/notes.txt", "plaintext", "x", &[]);
+        let outside = plugin.run_command("switch-to-active-file-repository", &host.invocation(), None).unwrap_err().to_string();
+        assert!(outside.contains("not inside a GitLab repository"), "{outside}");
+    }
 }

@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use openidea_plugin::host::{self, storage};
 use openidea_plugin::{Error, PickItem, Project, RepositoryStatus};
+use serde::Serialize;
 
 use crate::api;
 use crate::branch;
@@ -151,21 +152,178 @@ pub fn pickable(project: &Project) -> bool {
     project.root().map(|root| !repositories(project, &root).is_empty()).unwrap_or(false)
 }
 
+/// A repository entry rendered in the WebView searchable repository picker.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoPickerItem {
+    /// Absolute repository root (selection key).
+    pub root: String,
+    /// Short repository name (last segment of `path`, e.g. `retail-h5-prepaid`).
+    pub name: String,
+    /// Full GitLab `group/name` path.
+    pub path: String,
+    /// Workspace-relative path (or `"this window"` for the window's own repository).
+    pub place: String,
+    /// Checked-out branch name when available.
+    pub branch: Option<String>,
+    /// Whether this entry is the window's own repository.
+    pub is_window: bool,
+    /// Whether this repository is currently active in the Merge Requests panel.
+    pub selected: bool,
+}
+
+/// Payload sent to the WebView searchable repository picker dialog.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoPickerPayload {
+    /// Root of the currently active repository, if resolved.
+    pub current_root: Option<String>,
+    /// Repository containing the currently focused editor file when it differs from `current_root`.
+    pub active_file_repo: Option<RepoPickerItem>,
+    /// All discovered GitLab repositories in the workspace (window's own first).
+    pub items: Vec<RepoPickerItem>,
+}
+
+/// Short repository name from a GitLab `group/name` path.
+pub fn short_name(path: &str) -> &str {
+    let trimmed = path.trim_end_matches('/');
+    trimmed.rsplit('/').next().filter(|segment| !segment.is_empty()).unwrap_or(trimmed)
+}
+
+/// Label for the Merge Requests toolbar repository switcher button.
+pub fn button_label(repo: Option<&Repo>) -> String {
+    match repo {
+        Some(repo) => {
+            let name = short_name(&repo.path);
+            if name.is_empty() { "Repository".to_owned() } else { name.to_owned() }
+        }
+        None => "Repository".to_owned(),
+    }
+}
+
+/// Tooltip for the Merge Requests toolbar repository switcher button.
+pub fn button_tooltip(repo: Option<&Repo>, workspace_root: Option<&str>) -> String {
+    match repo {
+        Some(repo) => match workspace_root {
+            Some(root) => format!("{} ({})", repo.path, place(&repo.status.root, root)),
+            None => repo.path.clone(),
+        },
+        None => "Switch GitLab repository".to_owned(),
+    }
+}
+
+/// Human-readable location of `repo_root` within `window_root`.
+pub fn place(repo_root: &str, window_root: &str) -> String {
+    match same_root(repo_root, window_root) {
+        true => "this window".to_owned(),
+        false => relative_under(window_root, repo_root).unwrap_or_else(|| {
+            repo_root.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or(repo_root).to_owned()
+        }),
+    }
+}
+
 /// The pick list: every workspace repository, the window's own first.
 pub fn pick_items(project: &Project, root: &str) -> Vec<PickItem> {
     repositories(project, root).iter().map(|repo| PickItem::new(&repo.root, &label(repo, root))).collect()
 }
 
-/// `path (place)` with the window's repository marked and child ones named by their path relative to the workspace.
-fn label(repo: &WorkspaceRepo, window_root: &str) -> String {
-    let place = match same_root(&repo.root, window_root) {
-        true => "this window".to_owned(),
-        false => relative_under(window_root, &repo.root).unwrap_or_else(|| {
-            repo.root.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or(&repo.root).to_owned()
-        }),
+/// Builds the searchable repository picker payload for the WebView dialog.
+pub fn picker_payload(project: &Project, workspace_root: &str, active_file: Option<&str>) -> RepoPickerPayload {
+    let repos = repositories(project, workspace_root);
+    let current_root = resolve(project).ok().map(|repo| repo.status.root);
+    let to_item = |repo: &WorkspaceRepo| RepoPickerItem {
+        root: repo.root.clone(),
+        name: short_name(&repo.path).to_owned(),
+        path: repo.path.clone(),
+        place: place(&repo.root, workspace_root),
+        branch: repo.branch.clone(),
+        is_window: same_root(&repo.root, workspace_root),
+        selected: current_root.as_deref().is_some_and(|current| same_root(current, &repo.root)),
     };
 
-    format!("{} ({place})", repo.path)
+    let items: Vec<RepoPickerItem> = repos.iter().map(to_item).collect();
+    let active_file_repo = active_file
+        .and_then(|file| find_containing(project, &repos, file))
+        .map(to_item)
+        .filter(|item| !item.selected);
+
+    RepoPickerPayload { current_root, active_file_repo, items }
+}
+
+/// `path (place)` with the window's repository marked and child ones named by their path relative to the workspace.
+fn label(repo: &WorkspaceRepo, window_root: &str) -> String {
+    format!("{} ({})", repo.path, place(&repo.root, window_root))
+}
+
+/// Longest-root repository in `repos` containing `path`, skipping paths separated by an unowned nested `.git`.
+fn find_containing<'a>(project: &Project, repos: &'a [WorkspaceRepo], path: &str) -> Option<&'a WorkspaceRepo> {
+    let normalized = path.replace('\\', "/");
+    let matched = repos
+        .iter()
+        .filter(|repo| within(&repo.root, &normalized))
+        .max_by_key(|repo| repo.root.chars().count())?;
+
+    if has_nested_git_between(project, &matched.root, &normalized) {
+        return None;
+    }
+
+    Some(matched)
+}
+
+/// Whether there is a nested `.git` directory/file strictly between `repo_root` and `path`.
+fn has_nested_git_between(project: &Project, repo_root: &str, path: &str) -> bool {
+    let root = repo_root.trim_end_matches(['/', '\\']).replace('\\', "/");
+    let path = path.trim_end_matches(['/', '\\']).replace('\\', "/");
+    if !within(&root, &path) {
+        return false;
+    }
+
+    let mut dir = path.as_str();
+    while !same_root(dir, &root) {
+        if project.exists(&format!("{dir}/.git")).unwrap_or(false) {
+            return true;
+        }
+        let Some((parent, _)) = dir.rsplit_once('/') else {
+            break;
+        };
+        dir = parent;
+    }
+
+    false
+}
+
+/// Resolves the GitLab repository containing `file_path` for switching the Merge Requests panel.
+/// Fast-paths files inside the window's own repository without running child discovery on single-repo workspaces.
+pub fn repo_for_file(project: &Project, workspace_root: &str, file_path: &str) -> Option<Repo> {
+    let normalized = file_path.replace('\\', "/");
+    if selected(workspace_root).is_none() && in_window_repository(project, &normalized) {
+        let status = project.vcs_status().ok().flatten()?;
+        let (remote, path) = gitlab_remote(&project.vcs_remotes().ok()?)?;
+        return Some(
+            WorkspaceRepo {
+                root: status.root,
+                path,
+                remote,
+                branch: status.branch,
+                commit: status.commit,
+            }
+            .into_repo(),
+        );
+    }
+
+    let repos = repositories(project, workspace_root);
+    if let Some(repo) = find_containing(project, &repos, &normalized) {
+        return Some(repo.clone().into_repo());
+    }
+
+    if !within(workspace_root, &normalized) {
+        return None;
+    }
+
+    // Retry once after dropping cache in case a new nested repository or submodule was added.
+    forget();
+    let refreshed = repositories(project, workspace_root);
+    find_containing(project, &refreshed, &normalized).cloned().map(WorkspaceRepo::into_repo)
 }
 
 /// Relative path of `path` strictly under `root`, normalized with `/`.
@@ -1121,5 +1279,116 @@ mod tests {
         // Folder path with trailing slash also resolves to the nested repo.
         let folder = containing(&project, "/work/packages/frontend/retail-store-ordering-web/").unwrap();
         assert_eq!(folder.path, "retail-web/retail-store-ordering-web");
+    }
+
+    #[test]
+    fn button_label_and_tooltip_reflect_selected_repo_or_fallback() {
+        assert_eq!(short_name("retail-web/retail-h5-prepaid"), "retail-h5-prepaid");
+        assert_eq!(short_name("team/sub/prepaid-workspace/"), "prepaid-workspace");
+        assert_eq!(short_name("single"), "single");
+
+        let window_repo = WorkspaceRepo {
+            root: "/work".into(),
+            path: "ws/prepaid-workspace".into(),
+            remote: "origin".into(),
+            branch: Some("main".into()),
+            commit: Some("abc".into()),
+        }
+        .into_repo();
+        let child_repo = WorkspaceRepo {
+            root: "/work/packages/frontend/retail-h5-prepaid".into(),
+            path: "retail-web/retail-h5-prepaid".into(),
+            remote: "origin".into(),
+            branch: Some("feat/prepaid".into()),
+            commit: Some("def".into()),
+        }
+        .into_repo();
+
+        assert_eq!(button_label(None), "Repository");
+        assert_eq!(button_label(Some(&window_repo)), "prepaid-workspace");
+        assert_eq!(button_label(Some(&child_repo)), "retail-h5-prepaid");
+
+        assert_eq!(button_tooltip(None, Some("/work")), "Switch GitLab repository");
+        assert_eq!(button_tooltip(Some(&window_repo), Some("/work")), "ws/prepaid-workspace (this window)");
+        assert_eq!(
+            button_tooltip(Some(&child_repo), Some("/work")),
+            "retail-web/retail-h5-prepaid (packages/frontend/retail-h5-prepaid)"
+        );
+        assert_eq!(button_tooltip(Some(&child_repo), None), "retail-web/retail-h5-prepaid");
+    }
+
+    #[test]
+    fn picker_payload_builds_full_paths_selection_and_active_file_shortcut() {
+        let host = MockHost::install().with_capabilities(CAPS);
+        host.set_project_root(Some("/work"));
+        host.set_vcs_status(Some(root_status("/work")));
+        host.set_vcs_remotes(&[("origin", "https://gitlab.com/ws/prepaid-workspace.git")]);
+        host.add_file("README.md", "root");
+        host.add_file("packages/frontend/retail-h5-prepaid/.git", "gitdir: ../../../.git/modules/fe\n");
+        host.add_file("packages/frontend/retail-h5-prepaid/src/index.ts", "export {}");
+        host.add_dir("packages/gh-only/.git");
+        host.add_file("packages/gh-only/index.ts", "export {}");
+        let stage = "160000 1111111111111111111111111111111111111111 0\tpackages/frontend/retail-h5-prepaid\0";
+        host.on_process("git", move |args, _| match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+            ["ls-files", "--stage", "-z"] => git(Some(0), stage),
+            ["-C", "packages/frontend/retail-h5-prepaid", "remote", "-v"] => {
+                git(Some(0), "origin\thttps://gitlab.com/retail-web/retail-h5-prepaid.git (fetch)\n")
+            }
+            ["-C", "packages/frontend/retail-h5-prepaid", "rev-parse", "--abbrev-ref", "HEAD"] => git(Some(0), "feat/prepaid\n"),
+            ["-C", "packages/frontend/retail-h5-prepaid", "rev-parse", "HEAD"] => git(Some(0), "cafe111\n"),
+            ["-C", "packages/gh-only", "remote", "-v"] => {
+                git(Some(0), "origin\tgit@github.com:org/gh-only.git (fetch)\n")
+            }
+            _ => git(Some(128), ""),
+        });
+
+        let project = project_of(&host);
+        // Active file in nested child while window repo is currently selected -> shortcut offered.
+        let payload = picker_payload(&project, "/work", Some("/work/packages/frontend/retail-h5-prepaid/src/index.ts"));
+        assert_eq!(payload.current_root.as_deref(), Some("/work"));
+        assert_eq!(payload.items.len(), 2);
+        assert!(payload.items[0].is_window && payload.items[0].selected);
+        assert_eq!(payload.items[0].place, "this window");
+        assert_eq!(payload.items[1].name, "retail-h5-prepaid");
+        assert_eq!(payload.items[1].path, "retail-web/retail-h5-prepaid");
+        assert_eq!(payload.items[1].place, "packages/frontend/retail-h5-prepaid");
+        assert_eq!(payload.items[1].branch.as_deref(), Some("feat/prepaid"));
+        assert!(!payload.items[1].selected);
+        assert_eq!(payload.active_file_repo.as_ref().map(|r| r.root.as_str()), Some("/work/packages/frontend/retail-h5-prepaid"));
+
+        // Selecting that child repo hides the redundant active-file shortcut.
+        select("/work", Some("/work/packages/frontend/retail-h5-prepaid")).unwrap();
+        let same_payload = picker_payload(&project, "/work", Some("/work/packages/frontend/retail-h5-prepaid/src/index.ts"));
+        assert_eq!(same_payload.active_file_repo, None);
+        assert!(same_payload.items[1].selected);
+
+        // Editing a root file while child is selected offers switching back to the window repo.
+        let back_payload = picker_payload(&project, "/work", Some("/work/README.md"));
+        assert_eq!(back_payload.active_file_repo.as_ref().map(|r| r.place.as_str()), Some("this window"));
+
+        // A file inside a non-GitLab nested repository must not be attributed to the enclosing window repo.
+        let gh_payload = picker_payload(&project, "/work", Some("/work/packages/gh-only/index.ts"));
+        assert_eq!(gh_payload.active_file_repo, None);
+    }
+
+    #[test]
+    fn repo_for_file_fast_paths_single_repo_and_resolves_nested_children() {
+        let host = workspace();
+        let project = project_of(&host);
+
+        // Window file with no stored pick skips child discovery completely.
+        let root_repo = repo_for_file(&project, "/work", "/work/README.md").unwrap();
+        assert_eq!(root_repo.path, "g/p");
+        assert!(host.process_runs().is_empty());
+
+        // Child GitLab repository file resolves to svc-a.
+        let child_repo = repo_for_file(&project, "/work", "/work/svc-a/README.md").unwrap();
+        assert_eq!(child_repo.path, "g/svc-a");
+
+        // Child GitHub repository file is not misattributed to the GitLab root repo.
+        assert!(repo_for_file(&project, "/work", "/work/svc-b/nested/lib.rs").is_none());
+
+        // Outside file resolves to None.
+        assert!(repo_for_file(&project, "/work", "/outside/file.rs").is_none());
     }
 }

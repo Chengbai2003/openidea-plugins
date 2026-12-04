@@ -1,0 +1,231 @@
+/* Searchable workspace repository picker dialog for GitLab monorepos. */
+#toolbar button[data-gitlab-repo-button="true"] {
+  max-width: 240px;
+}
+#toolbar button[data-gitlab-repo-button="true"] .action-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#gitlab-repo-picker {
+  width: min(560px, calc(100vw - 24px));
+  max-height: min(540px, calc(100vh - 24px));
+  padding: 0;
+  overflow: hidden;
+  background: var(--ui-panel);
+  color: var(--ui-fg);
+  border: 1px solid var(--ui-popup-border, var(--ui-border));
+  border-radius: 8px;
+  box-shadow: var(--ui-popup-shadow);
+}
+#gitlab-repo-picker[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.gitlab-repo-header {
+  display: flex;
+  align-items: center;
+  gap: var(--ui-space-2);
+  padding: var(--ui-space-2) var(--ui-space-3);
+  border-bottom: 1px solid var(--ui-separator);
+  flex: none;
+}
+.gitlab-repo-header h2 {
+  margin: 0;
+  font-size: var(--ui-text);
+  font-weight: 600;
+  color: var(--ui-strong);
+}
+.gitlab-repo-count {
+  margin-right: auto;
+  font-size: var(--ui-text-small);
+  color: var(--ui-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.gitlab-repo-search-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--ui-space-1);
+  padding: var(--ui-space-2) var(--ui-space-3);
+  border-bottom: 1px solid var(--ui-separator);
+  background: var(--ui-bg);
+  flex: none;
+}
+.gitlab-repo-search-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.gitlab-repo-search-wrap .search-icon {
+  position: absolute;
+  left: 8px;
+  display: flex;
+  pointer-events: none;
+  color: var(--ui-muted);
+}
+#gitlab-repo-picker-search {
+  width: 100%;
+  padding-left: 28px;
+}
+
+.gitlab-repo-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--ui-space-1) var(--ui-space-2) var(--ui-space-2);
+  background: var(--ui-bg);
+}
+
+.gitlab-repo-section {
+  padding: var(--ui-space-2) var(--ui-space-2) var(--ui-space-1);
+  font-size: var(--ui-text-small);
+  font-weight: 600;
+  color: var(--ui-muted);
+}
+.gitlab-repo-section:first-child {
+  padding-top: var(--ui-space-1);
+}
+
+#gitlab-repo-picker .gitlab-repo-item {
+  width: 100%;
+  height: auto;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  gap: 2px;
+  margin: 2px 0;
+  padding: 7px 10px;
+  border: 1px solid transparent;
+  border-radius: var(--ui-radius);
+  background: transparent;
+  color: var(--ui-fg);
+  text-align: left;
+  white-space: normal;
+  font-weight: 400;
+  cursor: pointer;
+}
+#gitlab-repo-picker .gitlab-repo-item:hover {
+  background: var(--ui-hover);
+  border-color: transparent;
+}
+#gitlab-repo-picker .gitlab-repo-item--current {
+  box-shadow: inset 3px 0 0 var(--ui-accent);
+  background: color-mix(in srgb, var(--ui-selected) 35%, transparent);
+}
+#gitlab-repo-picker .gitlab-repo-item--active-file {
+  background: var(--ui-info-bg);
+  border-color: var(--ui-info-border);
+}
+#gitlab-repo-picker .gitlab-repo-item--active,
+#gitlab-repo-picker .gitlab-repo-item--active:hover {
+  background: var(--ui-selected);
+  border-color: color-mix(in srgb, var(--ui-accent) 55%, transparent);
+  color: var(--ui-fg);
+}
+
+.gitlab-repo-primary {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--ui-space-2);
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.gitlab-repo-title {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  line-height: 1.35;
+}
+.gitlab-repo-group {
+  color: var(--ui-muted);
+  font-weight: 400;
+}
+.gitlab-repo-name {
+  color: var(--ui-strong);
+  font-weight: 600;
+}
+
+.gitlab-repo-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--ui-space-1);
+  flex: none;
+}
+.gitlab-repo-badge {
+  padding: 1px 6px;
+  border-radius: 3px;
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 600;
+  background: var(--ui-hover);
+  color: var(--ui-muted);
+}
+.gitlab-repo-badge--current {
+  background: color-mix(in srgb, var(--ui-accent) 16%, transparent);
+  color: var(--ui-accent);
+}
+.gitlab-repo-badge--active-file {
+  background: color-mix(in srgb, var(--ui-info) 16%, transparent);
+  color: var(--ui-info);
+}
+
+.gitlab-repo-secondary {
+  display: flex;
+  align-items: baseline;
+  gap: var(--ui-space-2);
+  flex-wrap: wrap;
+  font-size: var(--ui-text-small);
+  line-height: 1.35;
+  color: var(--ui-muted);
+  min-width: 0;
+}
+.gitlab-repo-place {
+  font-family: var(--ui-mono);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.gitlab-repo-branch {
+  font-family: var(--ui-mono);
+  color: var(--ui-muted);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.gitlab-repo-branch::before {
+  content: "· ";
+}
+
+.gitlab-repo-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--ui-space-2);
+  padding: var(--ui-space-4) var(--ui-space-3);
+  color: var(--ui-muted);
+}
+.gitlab-repo-empty p {
+  margin: 0;
+}
+
+.gitlab-repo-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ui-space-2);
+  padding: var(--ui-space-2) var(--ui-space-3);
+  border-top: 1px solid var(--ui-separator);
+  background: var(--ui-panel);
+  flex: none;
+}
+.gitlab-repo-hint {
+  font-size: var(--ui-text-small);
+  color: var(--ui-muted);
+}
