@@ -792,7 +792,12 @@ impl GitLab {
         match event {
             ViewEvent::Button(id) if id == "refresh" => {
                 self.reset();
+                self.me = None;
                 workspace::forget();
+                if host::secret_is_set(api::token()) && gitlab_project(ctx).is_ok() {
+                    let _task = host::begin_task("Refreshing GitLab", false);
+                    self.me()?;
+                }
                 refresh_mr_view(DETAILS);
             }
             ViewEvent::Button(id) if id == "repo" => {

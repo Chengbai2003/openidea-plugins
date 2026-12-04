@@ -99,6 +99,11 @@ impl GitLab {
         let path = match event {
             ViewEvent::Button(id) if id == "refresh" => {
                 self.projects = None;
+                self.me = None;
+                if host::secret_is_set(api::token()) {
+                    let _task = host::begin_task("Refreshing GitLab", false);
+                    self.me()?;
+                }
                 ui_kit::web::refresh_view(PROJECTS, include_str!("ui_config.json"));
                 return Ok(());
             }

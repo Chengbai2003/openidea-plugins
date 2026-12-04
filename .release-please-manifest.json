@@ -5,7 +5,7 @@
   "plugins/devcontainer": "0.4.0",
   "plugins/dotenv": "0.4.1",
   "plugins/flyway": "0.5.0",
-  "plugins/gitlab": "0.5.2",
+  "plugins/gitlab": "0.5.3",
   "plugins/ideolog": "0.5.0",
   "plugins/ignore": "0.5.0",
   "plugins/kube-explorer": "0.5.0",

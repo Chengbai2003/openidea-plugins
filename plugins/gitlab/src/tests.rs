@@ -228,7 +228,7 @@ fn lists_merge_requests_assigned_to_me_then_cycles_filters() {
     assert_eq!(items[0].detail.as_deref(), Some("ann · feature → main"));
     let list = host.requests().into_iter().find(|r| r.url.contains("merge_requests?")).unwrap();
     assert!(list.url.contains("state=opened&scope=assigned_to_me"));
-    assert_eq!(list.headers[0], ("Authorization".into(), "Bearer glpat-x".into()));
+    assert_eq!(list.headers[0], ("PRIVATE-TOKEN".into(), "glpat-x".into()));
 
     host.answer_next_prompt(Some(&["quick"]));
     host.answer_next_prompt(Some(&["closed"]));
@@ -991,15 +991,15 @@ fn the_token_never_appears_in_requests_logs_notifications_or_views() {
     host.set_vcs_remotes(&[("origin", "git@github.com:x/y.git")]);
     GitLab::default().run_command("share-project", &host.invocation(), None).unwrap();
 
-    assert_eq!(api::authorization("https://gitlab.com").unwrap(), "Bearer {{secret:token}}");
+    assert_eq!(api::authorization("https://gitlab.com").unwrap(), "{{secret:token}}");
     let requests = host.requests();
     assert!(requests.len() >= 5, "{requests:?}");
     for request in &requests {
-        let authorization: Vec<_> = request.headers.iter().filter(|(name, _)| name == "Authorization").collect();
-        assert_eq!(authorization, [&("Authorization".to_owned(), "Bearer glpat-x".to_owned())], "{}", request.url);
+        let auth: Vec<_> = request.headers.iter().filter(|(name, _)| name == "PRIVATE-TOKEN").collect();
+        assert_eq!(auth, [&("PRIVATE-TOKEN".to_owned(), "glpat-x".to_owned())], "{}", request.url);
         assert!(!request.url.contains("glpat-x"));
         assert!(!String::from_utf8_lossy(request.body.as_deref().unwrap_or_default()).contains("glpat-x"));
-        assert!(request.headers.iter().filter(|(name, _)| name != "Authorization").all(|(_, value)| !value.contains("glpat-x")));
+        assert!(request.headers.iter().filter(|(name, _)| name != "PRIVATE-TOKEN").all(|(_, value)| !value.contains("glpat-x")));
     }
     assert!(host.logs().iter().all(|(_, line)| !line.contains("glpat-x")));
     assert!(host.notifications().iter().all(|n| !format!("{n:?}").contains("glpat-x")));
@@ -4649,7 +4649,7 @@ fn account_slots_use_declared_secret_placeholders_and_expire_previous_identity()
     assert!(plugin.me.is_none()&&plugin.projects.is_none()&&plugin.content_snapshots.is_empty());
     assert_ne!(selection_scope(&gitlab_project(&h.invocation()).unwrap()),previous);
     assert!(plugin.checked_selection(&gitlab_project(&h.invocation()).unwrap(),&h.invocation()).is_err());
-    assert_eq!(api::authorization("https://gitlab.com").unwrap(),"Bearer {{secret:secondary-token}}");
+    assert_eq!(api::authorization("https://gitlab.com").unwrap(),"{{secret:secondary-token}}");
     assert!(!api::authorization("https://gitlab.com").unwrap().contains("second-private-token"));
 }
 #[test]
@@ -5214,5 +5214,46 @@ mod workspace_selector {
         // CLI checkout on a picked nested child repo gives a clear own-window explanation instead of a dirty-worktree error.
         let cli_err = plugin.run_command("checkout-source-cli", &host.invocation(), None).unwrap_err().to_string();
         assert!(cli_err.contains("own window"), "{cli_err}");
+    }
+
+    #[test]
+    fn list_refresh_preflights_self_hosted_server_interactively_with_private_token() {
+        api::reset_compat();
+        let host = MockHost::install().with_capabilities(&["vcs.read", "editor.read", "net:gitlab.corp.test", "secrets", "storage"]);
+        host.set_vcs_status(Some(status("feature")));
+        host.set_vcs_remotes(&[("origin", "https://gitlab.corp.test/g/p.git")]);
+        host.set_setting("server", "\"https://gitlab.corp.test\"");
+        host.set_secret(api::TOKEN, "glpat-corp");
+        host.on_fetch(|r| {
+            assert_eq!(r.headers[0], ("PRIVATE-TOKEN".into(), "glpat-corp".into()), "{}", r.url);
+            if r.url.ends_with("/user") {
+                ok(r#"{"id":1,"username":"ann","name":"Ann"}"#)
+            } else if r.url.contains("/merge_requests?") {
+                ok(&format!("[{MR}]"))
+            } else {
+                Ok(HttpResponse { status: 404, headers: vec![], body: b"{}".to_vec() })
+            }
+        });
+
+        let mut plugin = GitLab::default();
+        // Initial non-interactive render cannot prompt for the new self-hosted server.
+        let initial = plugin.render(LIST, None, &host.invocation()).unwrap();
+        let Body::Message(msg) = &initial.body else { panic!("{initial:?}") };
+        assert!(msg.contains("Token not sent to gitlab.corp.test"), "{msg}");
+        assert!(host.requests().is_empty());
+
+        // Clicking Refresh runs in the interactive view event handler: confirms sending the token and performs GET /user
+        // so OpenIDEA's `net:ask` dialog can also trigger interactively, then caches `me` for render.
+        host.answer_next_prompt(Some(&[]));
+        plugin.handle(LIST, ViewEvent::Button("refresh".into()), &host.invocation()).unwrap();
+        assert_eq!(host.requests().len(), 1);
+        assert!(host.requests()[0].url.ends_with("/api/v4/user"));
+
+        let refreshed = plugin.render(LIST, None, &host.invocation()).unwrap();
+        let Body::Tree(items) = &refreshed.body else { panic!("{refreshed:?}") };
+        assert_eq!(items[0].label, "!7 Add parser");
+        // Render reused cached `me` and only fetched the MR list.
+        assert_eq!(host.requests().len(), 2);
+        assert!(host.requests()[1].url.contains("/merge_requests?"));
     }
 }

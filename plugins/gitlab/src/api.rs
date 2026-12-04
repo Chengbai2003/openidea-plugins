@@ -1,6 +1,7 @@
 //! gitlab.com REST (and one GraphQL mutation) for the parts of the original
 //! plugin that OpenIDEA can host. The token never reaches the plugin: the IDE
-//! fills `{{secret:token}}` in the `Authorization` header.
+//! fills `{{secret:token}}` in the `PRIVATE-TOKEN` header (with an automatic
+//! `Authorization: Bearer` fallback only if a server rejects `PRIVATE-TOKEN` with 401).
 
 use openidea_plugin::host::storage;
 use openidea_plugin::{Error, HttpRequest, LogLevel, host};
@@ -465,13 +466,15 @@ fn error_message(body: &str) -> String {
 }
 
 const TOKEN_ORIGIN_KEY: &str = "token-origin";
+pub(crate) const PRIVATE_TOKEN_HEADER: &str = "PRIVATE-TOKEN";
+const AUTHORIZATION_HEADER: &str = "Authorization";
 
 /// The IDE fills the placeholder; the plugin never sees the token. The token is for gitlab.com: any other server
 /// must be confirmed once (and again whenever it changes), and only from a command or view event, never a provider.
 pub(crate) fn authorization(server_origin: &str) -> Result<String, Error> {
-    let bearer = format!("Bearer {{{{secret:{}}}}}", token());
+    let secret = format!("{{{{secret:{}}}}}", token());
     if server_origin == DEFAULT_SERVER || storage::get(TOKEN_ORIGIN_KEY)?.as_deref() == Some(server_origin) {
-        return Ok(bearer);
+        return Ok(secret);
     }
 
     let host_name = server_host();
@@ -485,7 +488,43 @@ pub(crate) fn authorization(server_origin: &str) -> Result<String, Error> {
     }
 
     storage::set(TOKEN_ORIGIN_KEY, server_origin)?;
-    Ok(bearer)
+    Ok(secret)
+}
+
+fn auth_header(secret: &str, use_bearer: bool) -> (String, String) {
+    match use_bearer {
+        true => (AUTHORIZATION_HEADER.into(), format!("Bearer {secret}")),
+        false => (PRIVATE_TOKEN_HEADER.into(), secret.to_owned()),
+    }
+}
+
+/// Sends a GitLab HTTP request with `PRIVATE-TOKEN` first (the standard PAT header across GitLab 12.x–17.x,
+/// required on GitLab CE 13.8.8 where `Authorization: Bearer` rejects PATs with 401). If a server responds 401,
+/// retries once with the alternate auth header and caches the working mode per server and account slot.
+fn fetch_with_auth_fallback(
+    build_request: impl Fn((String, String)) -> Result<HttpRequest, Error>,
+    map_err: impl Fn(Error) -> Error,
+) -> Result<openidea_plugin::HttpResponse, Error> {
+    let origin = server();
+    let secret = authorization(&origin)?;
+    let slot = token();
+    let use_bearer = compat().uses_bearer(slot);
+
+    let request = build_request(auth_header(&secret, use_bearer))?;
+    let response = host::fetch(&request).map_err(&map_err)?;
+    require_callback_read_budget()?;
+
+    if response.status == 401 {
+        let retry_request = build_request(auth_header(&secret, !use_bearer))?;
+        let retry = host::fetch(&retry_request).map_err(&map_err)?;
+        require_callback_read_budget()?;
+        if retry.status != 401 {
+            mark_compat(|c| c.set_bearer(slot, !use_bearer));
+            return Ok(retry);
+        }
+    }
+
+    Ok(response)
 }
 
 /// Marks the commands and view events (never providers, renders or background events) that may ask the user.
@@ -503,21 +542,24 @@ impl Drop for Interactive {
 
 fn send_with_status(method: &str, url: String, body: Option<Value>) -> Result<(u16, String), Error> {
     if CALLBACK_DEADLINE.get().is_some() && method!="GET" {return Err("Snapshot callbacks permit GET reads only.".into());}
-    let mut request = HttpRequest {
-        method: method.into(),
-        url,
-        headers: vec![("Authorization".into(), authorization(&server())?)],
-        body: None,
-        timeout_ms: Some(callback_timeout_ms(20_000)?),
-    };
-
-    if let Some(body) = body {
-        request.headers.push(("Content-Type".into(), "application/json".into()));
-        request.body = Some(body.to_string().into_bytes());
-    }
-
-    let response = host::fetch(&request)?;
-    require_callback_read_budget()?;
+    let body_bytes = body.map(|b| b.to_string().into_bytes());
+    let response = fetch_with_auth_fallback(
+        |auth| {
+            let mut request = HttpRequest {
+                method: method.into(),
+                url: url.clone(),
+                headers: vec![auth],
+                body: None,
+                timeout_ms: Some(callback_timeout_ms(20_000)?),
+            };
+            if let Some(bytes) = &body_bytes {
+                request.headers.push(("Content-Type".into(), "application/json".into()));
+                request.body = Some(bytes.clone());
+            }
+            Ok(request)
+        },
+        |e| e,
+    )?;
     Ok((response.status, response.text()))
 }
 
@@ -554,6 +596,22 @@ struct ServerCompat {
     draft_notes_unsupported: bool,
     approvals_unsupported: bool,
     set_draft_rest_fallback: bool,
+    bearer_primary: bool,
+    bearer_secondary: bool,
+}
+
+impl ServerCompat {
+    fn uses_bearer(self, slot: &str) -> bool {
+        if slot == TOKEN { self.bearer_primary } else { self.bearer_secondary }
+    }
+
+    fn set_bearer(&mut self, slot: &str, enabled: bool) {
+        if slot == TOKEN {
+            self.bearer_primary = enabled;
+        } else {
+            self.bearer_secondary = enabled;
+        }
+    }
 }
 
 const MAX_PAGES: usize = 10;
@@ -782,15 +840,16 @@ impl Project<'_> {
     pub fn raw_file(&self, path: &str, sha: &str) -> Result<String, Error> {
         const MAX_BYTES: usize = 2 * 1024 * 1024;
         let url = format!("{}/api/v4{}", server(), self.path(&format!("/repository/files/{}/raw?ref={}", encode(path), encode(safe::hex_sha(sha)?))));
-        let request = HttpRequest {
-            method: "GET".into(),
-            url,
-            headers: vec![("Authorization".into(), authorization(&server())?)],
-            body: None,
-            timeout_ms: Some(callback_timeout_ms(20_000)?),
-        };
-        let response = host::fetch(&request)?;
-        require_callback_read_budget()?;
+        let response = fetch_with_auth_fallback(
+            |auth| Ok(HttpRequest {
+                method: "GET".into(),
+                url: url.clone(),
+                headers: vec![auth],
+                body: None,
+                timeout_ms: Some(callback_timeout_ms(20_000)?),
+            }),
+            |e| e,
+        )?;
 
         match response.status {
             200..=299 if response.body.len() > MAX_BYTES => Err("The file is too large for the diff viewer. Open it on GitLab.".into()),
@@ -859,10 +918,16 @@ impl Project<'_> {
     /// Explicit caller only; plain text, no process, headers or raw errors exposed.
     pub fn job_trace(&self,job_id:u64)->Result<String,Error> {
         if job_id==0||DEADLINE.get().is_some_and(|d|now_secs()>=d) {return Err("Job trace request budget exhausted or invalid job.".into());}
-        let timeout_ms=DEADLINE.get().map(|deadline|deadline.saturating_sub(now_secs()).saturating_mul(1000).min(20_000) as u32).unwrap_or(20_000);
-        if timeout_ms==0 {return Err("Job trace request budget exhausted; retry explicitly.".into());}
-        let timeout_ms=callback_timeout_ms(timeout_ms)?;
-        let response=host::fetch(&HttpRequest{method:"GET".into(),url:format!("{}/api/v4{}",server(),self.path(&format!("/jobs/{job_id}/trace"))),headers:vec![("Authorization".into(),authorization(&server())?)],body:None,timeout_ms:Some(timeout_ms)}).map_err(|e|match e {Error::Denied(_)=>Error::Invalid(ui_kit::denied::message("Loading the job log",&format!("net:{}",server_host()),"GitLab")),_=>Error::Failed("Job trace request failed. Retry explicitly.".into())})?;
+        let url = format!("{}/api/v4{}",server(),self.path(&format!("/jobs/{job_id}/trace")));
+        let response = fetch_with_auth_fallback(
+            |auth| {
+                let timeout_ms=DEADLINE.get().map(|deadline|deadline.saturating_sub(now_secs()).saturating_mul(1000).min(20_000) as u32).unwrap_or(20_000);
+                if timeout_ms==0 {return Err("Job trace request budget exhausted; retry explicitly.".into());}
+                let timeout_ms=callback_timeout_ms(timeout_ms)?;
+                Ok(HttpRequest{method:"GET".into(),url:url.clone(),headers:vec![auth],body:None,timeout_ms:Some(timeout_ms)})
+            },
+            |e|match e {Error::Denied(_)=>Error::Invalid(ui_kit::denied::message("Loading the job log",&format!("net:{}",server_host()),"GitLab")),_=>Error::Failed("Job trace request failed. Retry explicitly.".into())},
+        )?;
         require_read_budget()?;
         if response.status!=200 {return Err(Error::Failed(format!("Job trace unavailable (HTTP {}). Retry explicitly or open on GitLab.",response.status)));}
         if response.body.len()>1<<20 {return Err("Job trace exceeds the 1 MiB plugin acceptance limit; host transfer cap is 8MiB.".into());}
@@ -1520,6 +1585,93 @@ mod tests {
 
         let err = Project("g/p").rerequest_review(7, 42).unwrap_err();
         assert!(err.to_string().contains("15.1"), "{err}");
+        reset_compat();
+    }
+
+    #[test]
+    fn private_token_header_used_for_rest_graphql_raw_file_and_job_trace_across_slots() {
+        let host = ce13_host();
+        host.set_secret("secondary-token", "glpat-secondary");
+        host.on_fetch(|r| {
+            if r.url.ends_with("/api/graphql") {
+                Ok(openidea_plugin::HttpResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: br#"{"data":{"mergeRequestSetDraft":{"errors":[]}}}"#.to_vec(),
+                })
+            } else if r.url.ends_with("/trace") {
+                Ok(openidea_plugin::HttpResponse { status: 200, headers: vec![], body: b"job log".to_vec() })
+            } else if r.url.contains("/repository/files/") {
+                Ok(openidea_plugin::HttpResponse { status: 200, headers: vec![], body: b"fn main() {}".to_vec() })
+            } else {
+                Ok(openidea_plugin::HttpResponse { status: 200, headers: vec![], body: br#"{"id":1,"username":"ann"}"#.to_vec() })
+            }
+        });
+
+        assert_eq!(authorization("https://git13.corp.test").unwrap(), "{{secret:token}}");
+        let _ = current_user().unwrap();
+        Project("g/p").set_draft(7, true).unwrap();
+        assert_eq!(Project("g/p").raw_file("src/main.rs", "01234567").unwrap(), "fn main() {}");
+        assert_eq!(Project("g/p").job_trace(5).unwrap(), "job log");
+
+        let primary_reqs = host.requests();
+        assert_eq!(primary_reqs.len(), 4);
+        for req in &primary_reqs {
+            assert_eq!(req.headers[0], (PRIVATE_TOKEN_HEADER.into(), "glpat-ce13".into()), "{}", req.url);
+            assert!(req.headers.iter().all(|(k, _)| !k.eq_ignore_ascii_case("Authorization")), "{}", req.url);
+        }
+
+        host.set_setting("accountSlot", "\"secondary\"");
+        assert_eq!(authorization("https://git13.corp.test").unwrap(), "{{secret:secondary-token}}");
+        let _ = current_user().unwrap();
+        let last = host.requests().pop().unwrap();
+        assert_eq!(last.headers[0], (PRIVATE_TOKEN_HEADER.into(), "glpat-secondary".into()));
+        reset_compat();
+    }
+
+    #[test]
+    fn falls_back_to_bearer_on_401_and_caches_per_server_and_slot() {
+        let host = ce13_host();
+        host.set_secret("secondary-token", "glpat-secondary");
+        host.on_fetch(|r| {
+            let has_bearer = r.headers.iter().any(|(k, v)| k == "Authorization" && v == "Bearer glpat-ce13");
+            let has_secondary_pat = r.headers.iter().any(|(k, v)| k == "PRIVATE-TOKEN" && v == "glpat-secondary");
+            if has_bearer || has_secondary_pat {
+                Ok(openidea_plugin::HttpResponse { status: 200, headers: vec![], body: br#"{"id":1,"username":"ann"}"#.to_vec() })
+            } else {
+                Ok(openidea_plugin::HttpResponse { status: 401, headers: vec![], body: br#"{"message":"401 Unauthorized"}"#.to_vec() })
+            }
+        });
+
+        // Primary tries PRIVATE-TOKEN first, falls back to Bearer on 401, and caches Bearer for subsequent calls.
+        assert_eq!(current_user().unwrap().username, "ann");
+        assert_eq!(current_user().unwrap().username, "ann");
+        let reqs = host.requests();
+        assert_eq!(reqs.len(), 3);
+        assert_eq!(reqs[0].headers[0], (PRIVATE_TOKEN_HEADER.into(), "glpat-ce13".into()));
+        assert_eq!(reqs[1].headers[0], (AUTHORIZATION_HEADER.into(), "Bearer glpat-ce13".into()));
+        assert_eq!(reqs[2].headers[0], (AUTHORIZATION_HEADER.into(), "Bearer glpat-ce13".into()));
+
+        // Secondary slot stays on PRIVATE-TOKEN independently.
+        host.set_setting("accountSlot", "\"secondary\"");
+        assert_eq!(current_user().unwrap().username, "ann");
+        let last = host.requests().pop().unwrap();
+        assert_eq!(last.headers[0], (PRIVATE_TOKEN_HEADER.into(), "glpat-secondary".into()));
+        reset_compat();
+    }
+
+    #[test]
+    fn invalid_token_401_keeps_private_token_as_default() {
+        let host = ce13_host();
+        host.on_fetch(|_| Ok(openidea_plugin::HttpResponse { status: 401, headers: vec![], body: br#"{"message":"401 Unauthorized"}"#.to_vec() }));
+
+        let err = current_user().unwrap_err();
+        assert!(err.to_string().contains("rejected the access token"), "{err}");
+        assert!(!compat().uses_bearer(TOKEN));
+        let reqs = host.requests();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].headers[0], (PRIVATE_TOKEN_HEADER.into(), "glpat-ce13".into()));
+        assert_eq!(reqs[1].headers[0], (AUTHORIZATION_HEADER.into(), "Bearer glpat-ce13".into()));
         reset_compat();
     }
 }

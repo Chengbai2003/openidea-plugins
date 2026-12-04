@@ -295,7 +295,7 @@ More: [repository troubleshooting](../../README.md#troubleshooting).
 ### Connection
 
 - REST API under `https://gitlab.com/api/v4` (or `<server>/api/v4`). `https://gitlab.com/api/graphql` is used for Mark as Draft / Mark as Ready.
-- The IDE puts the token in the `Authorization` header; the plugin only gets secret placeholders.
+- The IDE puts the token in the `PRIVATE-TOKEN` header (falling back to `Authorization: Bearer` only on 401); the plugin only gets secret placeholders.
 - A self-hosted server uses `net:ask`, revocable under Settings › Plugins.
 - Lists are read page by page: merge requests 50 per page, projects 100 per page, up to 10 pages each. All the lists of one command or refresh share a 35 s budget; lists after it are partial or empty.
 
